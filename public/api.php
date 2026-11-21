@@ -5,14 +5,29 @@ require APP_DIR . '/lib/EnexImport.php';
 
 security_headers(false);
 $user = current_user();
-if (!$user) json_error('로그인이 필요합니다', 401);
+$byDevice = $user && ($user['method'] ?? '') === 'device';   // 연결된 기기(다른 PC)가 토큰으로 부름
+if (!$user) {
+    if (bearer_token() !== '') {
+        // 틀린 토큰을 계속 넣어 보는 것 막기 (주소별 5번 → 10분)
+        $k = ['tok:' . ($_SERVER['REMOTE_ADDR'] ?? '')];
+        if (Auth::throttleWait($k) > 0) json_error('잠시 막혔습니다. 10분 뒤 다시 하세요.', 429);
+        Auth::throttleFail($k);
+        json_error('연결이 끊겼습니다. 다시 로그인하세요.', 401, ['code' => 'token_invalid']);
+    }
+    json_error('로그인이 필요합니다', 401);
+}
 if (!empty($user['must_change'])) json_error('먼저 암호를 바꾸세요 (화면을 새로고침)', 403);
-session_write_close();   // 세션 잠금을 풀어 동시 요청이 막히지 않게 (이후 세션 변경 없음)
+if (session_status() === PHP_SESSION_ACTIVE) session_write_close();   // 세션 잠금을 풀어 동시 요청이 막히지 않게 (이후 세션 변경 없음)
 
 $action = (string)($_GET['a'] ?? '');
 $isPost = ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST';
-if ($isPost && !check_csrf($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null)) {
+// 토큰으로 온 요청은 쿠키를 안 쓰므로 CSRF 위험이 없어 확인하지 않는다
+if ($isPost && !$byDevice && !check_csrf($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null)) {
     json_error('보안 토큰이 맞지 않습니다. 페이지를 새로고침하세요.', 403);
+}
+// 연결된 기기에서는 하지 못하는 일: 통째로 복원, 기기 연결 관리
+if ($byDevice && in_array($action, ['restore_chunk', 'restore_finish', 'devices', 'device_revoke', 'device_revoke_all'], true)) {
+    json_error('연결된 기기에서는 할 수 없습니다. 서버 화면에서 하세요.', 403);
 }
 
 $in = [];
@@ -27,14 +42,29 @@ if ($isPost) {
 }
 
 $POST_ONLY = ['save', 'trash', 'restore', 'purge', 'empty_trash', 'nb_create', 'nb_rename', 'nb_delete', 'upload',
-              'restore_chunk', 'restore_finish', 'enex_finish', 'file_delete', 'note_view', 'macros'];
+              'restore_chunk', 'restore_finish', 'enex_finish', 'file_delete', 'note_view', 'macros', 'device_revoke', 'device_revoke_all',
+              'remote_connect_start', 'remote_connect_poll', 'remote_rename', 'remote_remove', 'remote_order',
+              'secret_create', 'secret_unlock', 'secret_change', 'secret_remove', 'import_note', 'move_cross'];
+// 비밀 노트북·서버 사이 옮기기는 이 PC(로컬 모드)의 사람만
+if ((str_starts_with($action, 'secret_') || $action === 'move_cross') && (!Remote::enabled() || $byDevice)) json_error('로컬 모드에서만 쓸 수 있습니다', 403);
+if (str_starts_with($action, 'secret_') && !Secret::available()) json_error('비밀 노트북을 쓰려면 PHP sodium 확장이 필요합니다(로컬 모드 배포의 php.ini 에 extension = sodium)', 400);
+// 원격 붙이기(로컬 모드)는 이 PC 의 사람만 (연결된 기기 토큰으로는 안 됨)
+if (str_starts_with($action, 'remote_') && (!Remote::enabled() || $byDevice)) json_error('이 설치에서는 원격 서버를 붙일 수 없습니다 (로컬 모드 전용)', 403);
 if (in_array($action, $POST_ONLY, true) && !$isPost) json_error('POST 로 요청하세요', 405);
+
+// 원격 서버를 붙여 쓰는 PC(로컬 모드): id·노트북에 원격 표시(r1~)가 있으면 그 원격으로 넘긴다 (app/lib/RemoteProxy.php)
+$remoteOn = Remote::enabled() && !$byDevice;
+if ($remoteOn) {
+    $rk = RemoteProxy::routeKey($action, $in, $_GET);
+    if ($rk !== '') RemoteProxy::forward($user['uid'], $rk, $action, $in, $_GET);
+}
 
 $id = (string)($in['id'] ?? $_GET['id'] ?? '');
 if ($id !== '' && !Store::validId($id)) json_error('잘못된 노트 ID');
 
 try {
     $store = new Store($user['uid']);
+    if (Secret::enabled() && !$byDevice) $store->keys = Secret::keysFromRequest($store->index());   // 비밀 노트북 열쇠(화면이 보냄)
 
     switch ($action) {
         case 'state':
@@ -43,27 +73,50 @@ try {
             $idx = $store->index();
             $notes = [];
             $att = $store->fileCounts();   // 첨부 있는 노트 표시용 [이미지 수, 다른 파일 수]
+            $secNb = [];
+            foreach ($idx['notebooks'] as $nb) if (!empty($nb['secret'])) $secNb[$nb['id']] = true;
             foreach ($idx['notes'] as $nid => $m) {
                 if (!empty($m['missing'])) continue;   // 파일이 아직 안 올라왔거나 지워진 노트
-                unset($m['hash'], $m['mtime'], $m['src']);   // 화면에 필요 없는 값은 빼서 전송량 줄임
+                if (isset($secNb[$m['notebook']])) {
+                    // 비밀 노트: 열쇠가 있으면 제목·요약을 풀고, 없으면 잠김으로
+                    $key = $store->keys[$m['notebook']] ?? null;
+                    $ts = $key !== null && !empty($m['et']) ? Secret::decSmall((string)$m['et'], $key) : null;
+                    if ($ts !== null) { [$m['title'], $m['snippet']] = array_pad(explode("\n", $ts, 2), 2, ''); }
+                    else { $m['title'] = ''; $m['snippet'] = ''; $m['locked'] = true; }
+                }
+                unset($m['hash'], $m['mtime'], $m['src'], $m['et']);   // 화면에 필요 없는 값은 빼서 전송량 줄임
                 if (isset($att[(string)$nid])) $m['att'] = $att[(string)$nid];
                 $notes[] = ['id' => (string)$nid] + $m;
             }
-            json_out([
+            $out = [
                 'ok'        => true,
                 'user'      => ['email' => $user['email'], 'name' => $user['name'], 'picture' => $user['picture'],
-                                'method' => Auth::METHODS[$user['method'] ?? 'google'] ?? '', 'uid' => $user['uid']],
-                'notebooks' => $idx['notebooks'],
+                                'method' => $byDevice ? '연결된 기기' : (Auth::METHODS[$user['method'] ?? 'google'] ?? ''), 'uid' => $user['uid']],
+                'notebooks' => array_map(fn($nb) => empty($nb['secret']) ? $nb
+                                   : ['secret' => true, 'unlocked' => isset($store->keys[$nb['id']])] + array_diff_key($nb, ['secret' => 1]), $idx['notebooks']),
                 'notes'     => $notes,
                 'uploadMax' => (int)config('upload_max_mb', 20) * 1024 * 1024,
                 'macros'    => $store->macros(),
-            ]);
+                'version'   => APP_VERSION,
+                // 정보창의 "연결된 기기" 칸: 서버에서만 (로컬 모드 PC 는 바깥에서 연결할 수 없으므로 안 보임)
+                'features'  => ['connect' => Connect::enabled() && !$byDevice && !Remote::enabled(),
+                                'remote' => $remoteOn,     // 원격 서버 붙이기 (로컬 모드)
+                                'secret' => Secret::enabled() && !$byDevice,   // 비밀 노트북 (로컬 모드 + sodium)
+                                'local'  => Remote::enabled() && !$byDevice],
+                // 로컬 모드: 마지막 백업 시각(백업 알림), 노트 폴더가 클라우드 동기화 폴더 안인지(경고)
+                'lastBackup' => Remote::enabled() ? (int)@filemtime(DATA_DIR . '/users/' . $user['uid'] . '/.lastbackup') : null,
+                'syncFolder' => Remote::enabled() ? sync_folder_name(DATA_DIR) : '',
+            ];
+            // 원격 서버를 붙였으면 그 노트북·노트를 합치고 묶음 정보(remotes)를 붙임 (서버마다 동시에, 안 되는 서버는 빼고)
+            json_out($remoteOn ? RemoteProxy::mergeState($user['uid'], $out) : $out);
 
         case 'note':
             $idx = $store->index();
             if (!isset($idx['notes'][$id])) json_error('노트가 없습니다', 404);
-            $n = $store->readNote($id);
-            json_out(['ok' => true, 'note' => ['id' => $id] + $n + $idx['notes'][$id], 'files' => $store->listFiles($id)]);
+            $n = $store->readNote($id, $idx);
+            $meta = $idx['notes'][$id];
+            unset($meta['title'], $meta['snippet'], $meta['et'], $meta['hash'], $meta['mtime'], $meta['src']);
+            json_out(['ok' => true, 'note' => ['id' => $id] + $n + $meta, 'files' => $store->listFiles($id)]);
 
         case 'save':
             $data = array_intersect_key($in, array_flip(['id', 'title', 'body', 'notebook', 'tags', 'pinned', 'fixed', 'rev']));
@@ -78,11 +131,14 @@ try {
             json_out(['ok' => true, 'note' => ['id' => $id] + $m]);
 
         case 'purge':
-            $ids = array_values(array_filter((array)($in['ids'] ?? [$id]), fn($x) => is_string($x) && Store::validId($x)));
-            json_out(['ok' => true, 'count' => $store->purge($ids)]);
+            $ids = (array)($in['ids'] ?? [$id]);
+            $rc = 0;
+            if ($remoteOn) $ids = RemoteProxy::purgeRemote($user['uid'], $ids, $rc);   // 원격 몫은 그 서버로, 남은 것이 내 PC 몫
+            $ids = array_values(array_filter($ids, fn($x) => is_string($x) && Store::validId($x)));
+            json_out(['ok' => true, 'count' => $store->purge($ids) + $rc]);
 
         case 'empty_trash':
-            json_out(['ok' => true, 'count' => $store->emptyTrash()]);
+            json_out(['ok' => true, 'count' => $store->emptyTrash() + ($remoteOn ? RemoteProxy::emptyTrashRemote($user['uid']) : 0)]);
 
         case 'nb_create':
             json_out(['ok' => true, 'notebook' => $store->createNotebook((string)($in['name'] ?? ''))]);
@@ -97,7 +153,11 @@ try {
 
         case 'search':
             $q = (string)($_GET['q'] ?? '');
-            json_out(['ok' => true, 'hits' => $store->search($q, !empty($_GET['trash']))]);
+            // 범위: all(기본) · local(이 PC 만 — 검색어를 서버로 보내지 않음) · r1 등(그 서버만)
+            $scope = (string)($_GET['scope'] ?? 'all');
+            $hits = preg_match('/^r\d{1,3}$/', $scope) ? [] : $store->search($q, !empty($_GET['trash']));
+            if ($remoteOn && $scope !== 'local') $hits = RemoteProxy::search($user['uid'], $hits, $_GET, $scope === 'all' ? null : [$scope]);
+            json_out(['ok' => true, 'hits' => $hits]);
 
         case 'note_view':   // 노트를 마지막으로 본 방식 기억 (소스·마크다운·위지윅)
             $store->setView($id, (string)($in['view'] ?? ''));
@@ -105,6 +165,83 @@ try {
 
         case 'macros':   // 빠른 입력 목록 저장
             json_out(['ok' => true, 'macros' => $store->saveMacros($in['macros'] ?? [])]);
+
+        case 'devices':   // 이 계정에 연결된 기기 (정보창)
+            json_out(['ok' => true, 'devices' => Connect::deviceList($user['uid']), 'idleDays' => Connect::IDLE_DAYS]);
+
+        case 'device_revoke':
+            if (!Connect::revoke($user['uid'], (string)($in['device'] ?? ''))) json_error('이미 끊긴 기기입니다', 404);
+            json_out(['ok' => true, 'devices' => Connect::deviceList($user['uid'])]);
+
+        case 'device_revoke_all':
+            json_out(['ok' => true, 'revoked' => Connect::revokeAll($user['uid']), 'devices' => []]);
+
+        // ---------- 원격 서버 붙이기 (로컬 모드) ----------
+        case 'remote_list':   // ?check=1 이면 연결 상태도 (서버마다 최대 5초, 동시에)
+            json_out(['ok' => true, 'remotes' => Remote::publicList($user['uid']), 'device' => Remote::deviceName(),
+                      'status' => !empty($_GET['check']) ? Remote::status($user['uid']) : null]);
+
+        case 'remote_connect_start':   // {url, device, key?(다시 로그인)}
+            json_out(['ok' => true] + Remote::connectStart($user['uid'], (string)($in['url'] ?? ''), (string)($in['device'] ?? ''), (string)($in['key'] ?? '')));
+
+        case 'remote_connect_poll':    // {cid}
+            json_out(['ok' => true] + Remote::connectPoll($user['uid'], (string)($in['cid'] ?? '')));
+
+        case 'remote_rename':          // {key, name}
+            Remote::rename($user['uid'], (string)($in['key'] ?? ''), (string)($in['name'] ?? ''));
+            json_out(['ok' => true, 'remotes' => Remote::publicList($user['uid'])]);
+
+        case 'remote_order':           // {keys:[]}
+            Remote::reorder($user['uid'], array_map('strval', (array)($in['keys'] ?? [])));
+            json_out(['ok' => true, 'remotes' => Remote::publicList($user['uid'])]);
+
+        case 'remote_remove':          // {key}
+            $revoked = Remote::remove($user['uid'], (string)($in['key'] ?? ''));
+            json_out(['ok' => true, 'revoked' => $revoked, 'remotes' => Remote::publicList($user['uid'])]);
+
+        // ---------- 비밀 노트북 (로컬 모드) ----------
+        case 'secret_create':   // {nb, password} → 노트북의 노트를 모두 암호화. 열쇠와 복구 키(한 번만)를 돌려줌
+            $nb = (string)($in['nb'] ?? '');
+            [$meta, $key, $rc] = Secret::create((string)($in['password'] ?? ''));
+            $n = $store->makeSecret($nb, $meta, $key);
+            json_out(['ok' => true, 'key' => Secret::keyB64($key), 'recovery' => $rc, 'count' => $n]);
+
+        case 'secret_unlock':   // {nb, password(또는 복구 키)} → 열쇠
+            $nb = (string)($in['nb'] ?? '');
+            $sec = Store::nbSecret($store->index(), $nb);
+            if ($sec === null) json_error('비밀 노트북이 아닙니다');
+            $tk = ['secret:' . $user['uid'] . ':' . $nb];
+            if (Auth::throttleWait($tk) > 0) json_error('여러 번 틀려서 잠시 막았습니다. 10분 뒤 다시 하세요.', 429);
+            $key = Secret::unlock($sec, (string)($in['password'] ?? ''));
+            if ($key === null) { Auth::throttleFail($tk); json_error('잠금 암호가 맞지 않습니다'); }
+            json_out(['ok' => true, 'key' => Secret::keyB64($key)]);
+
+        case 'secret_change':   // {nb, password(새 잠금 암호)} — 잠금이 풀려 있어야 함
+            $nb = (string)($in['nb'] ?? '');
+            $sec = Store::nbSecret($store->index(), $nb);
+            if ($sec === null || !isset($store->keys[$nb])) json_error('먼저 잠금을 푸세요', 423, ['code' => 'locked']);
+            $store->setSecretMeta($nb, Secret::rewrap($sec, $store->keys[$nb], (string)($in['password'] ?? '')));
+            json_out(['ok' => true]);
+
+        case 'secret_remove':   // {nb} — 암호화를 풀어 보통 노트북으로 (잠금이 풀려 있어야 함)
+            json_out(['ok' => true, 'count' => $store->removeSecret((string)($in['nb'] ?? ''))]);
+
+        // ---------- 다른 저장 위치에서 옮겨 온 노트 만들기 (서버끼리도 씀) ----------
+        case 'import_note':   // 폼: meta(JSON: title, body(__NEWID__), notebook, tags, created, updated, pinned, fixed, view) + files[]
+            $meta = json_decode((string)($_POST['meta'] ?? ''), true);
+            if (!is_array($meta)) json_error('요청 형식 오류');
+            $files = [];
+            $up = $_FILES['files'] ?? null;
+            if (is_array($up) && is_array($up['tmp_name'] ?? null)) {
+                foreach ($up['tmp_name'] as $i => $tmp) {
+                    if (($up['error'][$i] ?? 1) !== UPLOAD_ERR_OK) json_error('첨부 전송 실패: ' . (string)($up['name'][$i] ?? ''));
+                    $files[] = [(string)$tmp, (string)$up['name'][$i]];
+                }
+            }
+            json_out(['ok' => true, 'note' => $store->importNew($meta, $files)]);
+
+        case 'move_cross':   // {ids:[], notebook} 내 PC ↔ 서버, 서버 ↔ 서버 옮기기 (첨부·날짜 포함 복사 후 원래 노트는 휴지통)
+            json_out(['ok' => true] + RemoteProxy::moveCross($user['uid'], $store, array_map('strval', (array)($in['ids'] ?? [])), (string)($in['notebook'] ?? '')));
 
         case 'usage':
             json_out(['ok' => true, 'usage' => $store->usage()]);
@@ -128,6 +265,7 @@ try {
         case 'backup':   // 노트 전체를 zip 으로 내려받기
             @set_time_limit(300);
             $zipPath = Backup::make($user['uid']);
+            @touch(DATA_DIR . '/users/' . $user['uid'] . '/.lastbackup');   // 백업 알림용
             header('Content-Type: application/zip');
             header('Content-Length: ' . filesize($zipPath));
             header('Content-Disposition: attachment; filename="note-backup-' . $user['uid'] . '-' . date('Ymd-Hi') . '.zip"');
@@ -200,7 +338,7 @@ try {
             json_error('알 수 없는 요청', 404);
     }
 } catch (RuntimeException $e) {
-    json_error($e->getMessage());
+    json_error($e->getMessage(), $e->getCode() === 423 ? 423 : 400, $e->getCode() === 423 ? ['code' => 'locked'] : []);
 } catch (Throwable $e) {
     error_log('[note api] ' . $e);
     json_error('서버 오류가 났습니다', 500);

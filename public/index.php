@@ -27,8 +27,9 @@ $ext = fn(string $url) => $desktop ? 'rgronote:open?url=' . rawurlencode($url) :
 $user = current_user();
 if ($user && !empty($user['must_change'])) redirect('password.php');   // 처음 암호로 들어왔으면 암호부터 바꾸게
 $app = (string)config('app_name', '알지로 노트');
-$v = '109';   // 정적 파일 캐시 갱신용
+$v = '113';   // 정적 파일 캐시 갱신용
 $loginErr = (string)($_SESSION['login_err'] ?? '');
+$loginNote = !$user && !empty($_SESSION['after_login']) ? '다른 PC 의 알지로 노트 연결을 허용하려면 먼저 로그인하세요.' : '';
 $loginId = (string)($_SESSION['login_id'] ?? '');
 unset($_SESSION['login_err'], $_SESSION['login_id']);
 // 만든 곳·만든 사람 (로그인 화면·사이드바 아래·사용자 정보)
@@ -69,6 +70,7 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
   <h1><?= e($app) ?></h1>
   <p>Rgro note · 개인 노트</p>
   <?php if ($loginErr !== ''): ?><p class="login-err" role="alert"><?= e($loginErr) ?></p><?php endif; ?>
+  <?php if ($loginNote !== ''): ?><p class="login-note"><?= e($loginNote) ?></p><?php endif; ?>
 <?php $methods = Auth::enabledMethods(); ?>
 <?php if (in_array('password', $methods, true)): ?>
   <form method="post" action="login.php" class="login-form">
@@ -108,7 +110,10 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
       <strong><?= e($app) ?></strong>
       <button class="icon only-mobile" data-act="close-side" aria-label="닫기">✕</button>
     </div>
-    <button class="btn primary new-note" data-act="new">＋ 새 노트</button>
+    <div class="new-wrap">
+      <button class="btn primary new-note" data-act="new"><span>＋ 새 노트</span><small id="new-where" hidden></small></button>
+      <button class="btn primary new-pick" id="new-pick" data-act="new-pick" title="만들 곳 고르기 (내 PC · 서버)" aria-label="만들 곳 고르기" hidden>▾</button>
+    </div>
     <nav>
       <a href="#" data-view="all" class="nav-item">모든 노트 <span class="cnt" id="cnt-all"></span></a>
       <a href="#" data-view="fixed" class="nav-item"><span class="nl"><i class="ic-slot" data-ic="pin"></i>고정</span><span class="cnt" id="cnt-fixed"></span></a>
@@ -152,9 +157,38 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
     <button type="button" class="btn small" data-act="macro-add">＋ 추가</button>
     <div class="dlg-foot"><button type="button" class="btn small" data-act="macro-cancel">취소</button> <button type="button" class="btn small primary" data-act="macro-save">저장</button></div>
   </dialog>
+  <dialog id="remote-dlg" aria-labelledby="remote-title">
+    <h3 id="remote-title">원격 서버 추가</h3>
+    <div id="rm-step1" class="rm-form">
+      <p class="muted small" id="rm-help">다른 곳에 설치한 알지로 노트(웹 서버)를 이 PC 에 붙여, 그 서버의 노트북을 같이 씁니다.<br>중요한 노트는 이 PC 에, 업무 노트는 서버에 둘 수 있습니다.</p>
+      <label>서버 주소 <input type="text" id="rm-url" placeholder="note.example.com" autocomplete="url" autocapitalize="off" spellcheck="false"></label>
+      <label>이 PC 이름 <small class="muted">(서버의 "연결된 기기" 목록에 보입니다)</small> <input type="text" id="rm-device" maxlength="40"></label>
+      <p class="login-err" id="rm-err" hidden></p>
+      <div class="dlg-foot"><button type="button" class="btn small" data-act="rm-cancel">취소</button> <button type="button" class="btn small primary" data-act="rm-go">연결</button></div>
+    </div>
+    <div id="rm-step2" hidden>
+      <p>새로 열린 창에서 <b id="rm-server"></b> 에 로그인한 뒤 <b>허용</b>을 누르세요.</p>
+      <div class="connect-code" id="rm-code"></div>
+      <p class="muted small">허용 화면에 이 확인 코드가 보이면 맞습니다. 허용은 다른 브라우저나 휴대폰에서 해도 됩니다.</p>
+      <p class="small">창이 안 열렸으면 → <a id="rm-link" href="#" target="_blank" rel="noopener">허용 화면 열기</a></p>
+      <p class="rm-wait" id="rm-wait">허용을 기다리는 중…</p>
+      <div class="dlg-foot"><button type="button" class="btn small" data-act="rm-cancel">닫기</button></div>
+    </div>
+  </dialog>
   <dialog id="user-dlg" aria-labelledby="user-title">
     <h3 id="user-title">사용자 정보</h3>
     <dl class="user-info" id="user-info"></dl>
+    <section id="dev-box" class="dev-box" hidden>
+      <h4>이 계정에 연결된 기기</h4>
+      <ul class="dev-list" id="dev-list"></ul>
+      <p class="muted small" id="dev-note"></p>
+      <p id="dev-all" hidden><button type="button" class="btn small danger" data-act="dev-revoke-all">모두 끊기</button></p>
+    </section>
+    <section id="rm-box" class="dev-box" hidden>
+      <h4>연결한 원격 서버</h4>
+      <ul class="dev-list" id="rm-list"></ul>
+      <p><button type="button" class="btn small" data-act="rm-add">＋ 원격 추가</button></p>
+    </section>
 <?php if (($user['method'] ?? '') === 'password' || !empty((Auth::accounts()[$user['uid']] ?? [])['login_id']) && Auth::enabled('password')): ?>
     <p class="user-pw"><a class="btn small" href="password.php">🔑 암호 바꾸기</a></p>
 <?php endif; ?>
@@ -162,6 +196,21 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
     <div class="dlg-foot"><button type="button" class="btn small" data-act="user-close">닫기</button></div>
   </dialog>
   <div id="ctx-menu" class="pop" role="menu" hidden></div>
+  <div id="nag" class="nag" role="status" hidden><span id="nag-msg"></span>
+    <button type="button" class="btn small primary" data-act="nag-backup">백업하기</button>
+    <button type="button" class="btn small" data-act="nag-close">나중에</button></div>
+  <dialog id="secret-dlg" aria-labelledby="secret-title">
+    <h3 id="secret-title"></h3>
+    <p class="muted small" id="secret-msg"></p>
+    <form id="secret-form" class="rm-form" autocomplete="off">
+      <label id="sec-l1">잠금 암호 <input type="password" id="sec-pw1"></label>
+      <label id="sec-l2">잠금 암호 한 번 더 <input type="password" id="sec-pw2" autocomplete="new-password"></label>
+      <div id="sec-rc" class="connect-code" hidden></div>
+      <label id="sec-ack" class="connect-opt" hidden><input type="checkbox" id="sec-ack-cb"> 복구 키를 안전한 곳에 적어 두었습니다</label>
+      <p class="login-err" id="sec-err" hidden></p>
+      <div class="dlg-foot"><button type="button" class="btn small" data-act="sec-cancel">취소</button> <button type="submit" class="btn small primary" id="sec-ok">확인</button></div>
+    </form>
+  </dialog>
   <dialog id="backup-dlg" aria-labelledby="backup-title">
     <h3 id="backup-title">백업 · 복원</h3>
     <section>
@@ -216,6 +265,7 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
     </div>
     <div class="search" id="search-bar" hidden>
       <input type="search" id="q" placeholder="검색 (제목·내용·태그)" autocomplete="off">
+      <select id="q-scope" aria-label="검색 범위" title="검색 범위 (내 PC 만 고르면 검색어를 서버로 보내지 않습니다)" hidden></select>
       <select id="sort" aria-label="정렬">
         <option value="updated:desc">수정일 ↓</option>
         <option value="updated:asc">수정일 ↑</option>

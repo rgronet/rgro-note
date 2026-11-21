@@ -58,6 +58,7 @@ a { color: var(--accent); }
 .login-box h1 { margin: 12px 0 4px; font-size: 22px; }
 .login-box p { color: var(--muted); margin: 0 0 24px; }
 .login-box .login-err { color: #dc2626; background: rgba(220, 38, 38, .08); border-radius: 8px; padding: 8px 10px; margin: -8px 0 16px; font-size: 14px; }
+.login-box .login-note { color: #1d4ed8; background: rgba(37, 99, 235, .08); border-radius: 8px; padding: 8px 10px; margin: -8px 0 16px; font-size: 14px; }
 .login-form { display: flex; flex-direction: column; gap: 8px; text-align: left; }
 .login-form input { padding: 11px 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--bg); color: var(--text); font-size: 15px; }
 /* 앱으로 쓸 때 암호 칸(보통 글 칸으로 바꿈)의 글자를 ● 로 가림 */
@@ -692,3 +693,46 @@ body.resizing iframe { pointer-events: none; }
 #app.dragging-notes #side .nav-item[data-view="notebook"] { outline: 1px dashed var(--line); outline-offset: -2px; }
 #side .nav-item.drop-on { background: var(--accent) !important; color: #fff !important; outline: 0 !important; }
 #side .nav-item.drop-on .cnt { color: #fff; }
+
+/* 기기 연결 허용 화면 (connect.php) */
+.connect-box .connect-code, #remote-dlg .connect-code, #secret-dlg .connect-code { text-align: center; font: 700 28px/1.2 ui-monospace, Consolas, monospace; letter-spacing: 3px; padding: 10px 0; margin: 4px 0 8px; border: 2px dashed currentColor; border-radius: 10px; }
+.connect-box .connect-opt { display: flex; align-items: center; gap: 6px; font-size: 14px; justify-content: center; }
+.connect-box .login-form .btn + .btn { margin-top: 0; }
+/* 정보창: 연결된 기기 */
+.dev-list { margin: 6px 0 0; padding: 0; list-style: none; }
+.dev-list li { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-top: 1px solid var(--line, rgba(128,128,128,.25)); }
+.dev-list li .dev-info { flex: 1; min-width: 0; }
+.dev-list li .dev-info small { display: block; color: var(--muted, #888); }
+.muted { color: var(--muted); }
+.dev-box h4 { margin: 14px 0 0; font-size: 14px; }
+.dev-box .small { font-size: 12px; margin: 6px 0 0; }
+/* 원격 서버 추가 창 */
+#remote-dlg { max-width: 440px; }
+#remote-dlg .rm-form label, #secret-dlg .rm-form label { display: block; margin: 10px 0; font-size: 14px; }
+#remote-dlg .rm-form input, #secret-dlg .rm-form input[type=password] { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; padding: 7px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: inherit; font: inherit; }
+#remote-dlg .rm-wait { color: var(--muted); }
+.rm-st { font-size: 12px; white-space: nowrap; }
+.rm-st.ok { color: #16a34a; } .rm-st.login, .rm-st.old { color: #d97706; } .rm-st.offline { color: var(--muted); }
+.dev-list li .dev-btns { display: flex; gap: 4px; flex-wrap: wrap; justify-content: flex-end; }
+/* 원격 서버 붙이기: 새 노트 만들 곳, 사이드바 묶음, 저장 위치 */
+.new-wrap { display: flex; gap: 2px; margin: 6px 12px 10px; }
+.new-wrap .new-note { margin: 0; flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: center; line-height: 1.25; }
+#new-where { font-size: 11px; font-weight: normal; opacity: .85; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.new-wrap .new-pick { padding: 0 9px; }
+.nb-grp { display: flex; align-items: center; gap: 6px; padding: 8px 10px 3px; font-size: 12px; font-weight: 600; color: var(--muted); }
+.nb-grp .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nb-grp.remote { cursor: grab; }
+.nb-grp.drop-on { outline: 1px dashed var(--accent, #2563eb); border-radius: 6px; }
+.nb-grp .icon { padding: 0 4px; }
+.rm-msg { padding: 2px 10px 6px 18px; font-size: 12px; color: var(--muted); }
+.rm-msg .text-btn { font-size: 12px; }
+.nb-label.remote { background: rgba(37, 99, 235, .12); color: #1d4ed8; }
+@media (prefers-color-scheme: dark) { .nb-label.remote { background: rgba(96, 165, 250, .16); color: #93c5fd; } }
+.mk-rm { color: #2563eb; font-size: 12px; }
+/* 비밀 노트북 · 백업 알림 · 검색 범위 */
+#secret-dlg { max-width: 420px; }
+#secret-dlg .connect-code { font-size: 20px; letter-spacing: 1px; }
+#secret-dlg .connect-opt { display: flex; gap: 6px; align-items: center; justify-content: flex-start; }
+.nag { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 50; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+       max-width: calc(100% - 32px); padding: 10px 14px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line); box-shadow: 0 4px 18px rgba(0,0,0,.18); font-size: 14px; }
+#q-scope { max-width: 120px; }

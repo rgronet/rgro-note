@@ -22,6 +22,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['user']['must_change'] = false;
         session_regenerate_id(true);
         $done = true;
+        if (!empty($_SESSION['after_login'])) redirect(take_after_login());   // 기기 연결 허용 화면에서 왔으면 바로 돌아감
     } catch (RuntimeException $e) {
         $err = $e->getMessage();
     }

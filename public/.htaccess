@@ -1,6 +1,11 @@
 Options -Indexes
 DirectoryIndex index.php
 
+# 기기 연결 토큰(Authorization: Bearer …)이 PHP 까지 오게 (CGI·FPM 호스팅은 기본으로 빠짐)
+<IfModule mod_setenvif.c>
+  SetEnvIf Authorization "(.+)" HTTP_AUTHORIZATION=$1
+</IfModule>
+
 <IfModule mod_mime.c>
   AddType application/manifest+json .webmanifest
 </IfModule>

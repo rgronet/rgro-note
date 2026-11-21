@@ -20,6 +20,8 @@ final class Store
 
     private string $dir;
     private ?array $srcSet = null;   // 가져오기 중복 확인용
+    /** 비밀 노트북 열쇠 [노트북id => 열쇠] (화면이 보낸 것 중 맞는 것, Secret::keysFromRequest). 디스크에 안 씀 */
+    public array $keys = [];
 
     public function __construct(string $uid)
     {
@@ -158,12 +160,61 @@ final class Store
         return mb_substr($s, 0, $len);
     }
 
-    /** @return array{title:string, body:string} */
-    public function readNote(string $id): array
+    /** @return array{title:string, body:string}  비밀 노트북 노트는 열쇠가 있어야 읽힌다(없으면 코드 423 예외) */
+    public function readNote(string $id, ?array $idx = null): array
     {
         $path = $this->notePath($id);
         if (!is_file($path)) throw new RuntimeException('노트 파일이 없습니다');
-        return self::parse((string)file_get_contents($path));
+        $raw = (string)file_get_contents($path);
+        if (Secret::isSealed($raw)) {
+            $idx ??= $this->index();
+            $nb = (string)($idx['notes'][$id]['notebook'] ?? '');
+            $key = $this->keys[$nb] ?? null;
+            if ($key === null) throw new RuntimeException('잠긴 비밀 노트입니다. 노트북 잠금을 먼저 푸세요.', 423);
+            $plain = Secret::open($raw, $key);
+            if ($plain === null) throw new RuntimeException('비밀 노트를 풀 수 없습니다(열쇠가 맞지 않음)', 423);
+            $raw = $plain;
+        }
+        return self::parse($raw);
+    }
+
+    /** 이 노트북의 비밀 설정(없으면 null) */
+    public static function nbSecret(array $idx, string $nb): ?array
+    {
+        foreach ($idx['notebooks'] as $n) if ($n['id'] === $nb) return !empty($n['secret']) ? (array)$n['secret'] : null;
+        return null;
+    }
+
+    /**
+     * 노트 파일 쓰기 + 메타(제목·요약·해시·mtime). 비밀 노트북이면 암호화하고 index 의 제목·요약은 비운 채 et(암호화한 제목·요약)만 둔다.
+     * 해시는 파일 내용 그대로의 md5 (reconcile 이 파일과 비교)
+     */
+    private function writeContent(array $idx, string $id, array &$meta, string $title, string $body): void
+    {
+        $nb = (string)$meta['notebook'];
+        $sec = self::nbSecret($idx, $nb);
+        $key = null;
+        if ($sec !== null) {
+            $key = $this->keys[$nb] ?? null;
+            if ($key === null) throw new RuntimeException('잠긴 비밀 노트북입니다. 먼저 잠금을 푸세요.', 423);
+        }
+        $plain = $title . "\n" . $body;
+        $raw = $key !== null ? Secret::seal($plain, $key) : $plain;
+        $path = $this->notePath($id);
+        atomic_write($path, $raw);
+        clearstatcache(true, $path);
+        $meta['mtime'] = (int)filemtime($path);
+        $meta['hash'] = md5($raw);
+        $snip = self::snippet($body);
+        if ($key !== null) {
+            $meta['title'] = '';
+            $meta['snippet'] = '';
+            $meta['et'] = Secret::encSmall($title . "\n" . $snip, $key);
+        } else {
+            $meta['title'] = $title;
+            $meta['snippet'] = $snip;
+            unset($meta['et']);
+        }
     }
 
     public static function parse(string $raw): array
@@ -178,14 +229,6 @@ final class Store
         $pos = strpos($raw, "\n");
         if ($pos === false) return ['title' => self::cleanTitle($raw), 'body' => ''];
         return ['title' => self::cleanTitle(substr($raw, 0, $pos)), 'body' => substr($raw, $pos + 1)];
-    }
-
-    private function writeNoteFile(string $id, string $title, string $body): int
-    {
-        $path = $this->notePath($id);
-        atomic_write($path, $title . "\n" . $body);
-        clearstatcache(true, $path);
-        return (int)filemtime($path);
     }
 
     // ---------- 노트 조작 (모두 잠금 안에서) ----------
@@ -223,8 +266,9 @@ final class Store
                 if (isset($in['rev']) && (int)$in['rev'] !== (int)$meta['rev']) {
                     return ['conflict' => true, 'id' => $id, 'note' => $meta];
                 }
-                ['title' => $title, 'body' => $body] = $this->readNote($id);
+                ['title' => $title, 'body' => $body] = $this->readNote($id, $idx);
             }
+            $oldNb = $isNew ? '' : (string)$meta['notebook'];
 
             $contentChanged = $isNew;
             if (array_key_exists('title', $in)) { $t = self::cleanTitle((string)$in['title']); $contentChanged = $contentChanged || $t !== $title; $title = $t; }
@@ -234,16 +278,102 @@ final class Store
             if (array_key_exists('pinned', $in)) $meta['pinned'] = (bool)$in['pinned'];
             if (array_key_exists('fixed', $in))  $meta['fixed'] = (bool)$in['fixed'];   // 목록 맨 위 고정
 
-            if ($contentChanged) {
-                $meta['mtime']   = $this->writeNoteFile($id, $title, $body);
-                $meta['hash']    = md5($title . "\n" . $body);
-                $meta['title']   = $title;
-                $meta['snippet'] = self::snippet($body);
-                if (!$isNew) $meta['updated'] = time();
+            // 비밀 노트북 안팎으로 옮기면 내용은 같아도 다시 써야 함(암호화하거나 풀거나)
+            $reseal = !$isNew && $oldNb !== $meta['notebook'] && (self::nbSecret($idx, $oldNb) !== null || self::nbSecret($idx, (string)$meta['notebook']) !== null);
+            if ($contentChanged || $reseal) {
+                $this->writeContent($idx, $id, $meta, $title, $body);
+                if ($contentChanged && !$isNew) $meta['updated'] = time();
             }
             $meta['rev'] = (int)$meta['rev'] + 1;
             $idx['notes'][$id] = $meta;
             return ['conflict' => false, 'id' => $id, 'note' => $meta];
+        });
+    }
+
+    /**
+     * 다른 저장 위치(내 PC ↔ 서버)에서 옮겨 온 노트를 한 번에 만든다(날짜·태그·즐겨찾기·첨부 그대로).
+     * $n: title, body(첨부 주소의 노트 id 자리는 __NEWID__), notebook, tags, created, updated, pinned, fixed, view
+     * $files: [[임시 파일 경로, 이름], ...]
+     */
+    public function importNew(array $n, array $files): array
+    {
+        if (strlen((string)($n['body'] ?? '')) > self::MAX_BODY) throw new RuntimeException('노트가 너무 큽니다(2MB 제한)');
+        return $this->mutate(function (array &$idx) use ($n, $files) {
+            do { $id = self::newId(); } while (isset($idx['notes'][$id]));
+            $nb = (string)($n['notebook'] ?? '');
+            if (!$this->notebookExists($idx, $nb)) $nb = $idx['notebooks'][0]['id'];
+            $body = str_replace('__NEWID__', rawurlencode($id), self::cleanBody((string)($n['body'] ?? '')));
+            foreach ($files as [$path, $name]) {
+                $new = $this->addFile($id, (string)$path, (string)$name, false);
+                if ($new !== $name) $body = str_replace('&f=' . rawurlencode((string)$name), '&f=' . rawurlencode($new), $body);
+            }
+            $now = time();
+            $ok = fn($t) => is_numeric($t) && (int)$t > 315532800 && (int)$t < $now + 86400;
+            $meta = ['title' => '', 'snippet' => '', 'notebook' => $nb, 'tags' => self::cleanTags($n['tags'] ?? []),
+                     'created' => $ok($n['created'] ?? null) ? (int)$n['created'] : $now,
+                     'updated' => $ok($n['updated'] ?? null) ? (int)$n['updated'] : $now,
+                     'rev' => 1, 'trashed' => null, 'pinned' => !empty($n['pinned']), 'mtime' => 0];
+            if (!empty($n['fixed'])) $meta['fixed'] = true;
+            if (in_array($n['view'] ?? '', self::VIEWS, true)) $meta['view'] = $n['view'];
+            $this->writeContent($idx, $id, $meta, self::cleanTitle((string)($n['title'] ?? '')), $body);
+            $path = $this->notePath($id);
+            @touch($path, $meta['updated']);
+            clearstatcache(true, $path);
+            $meta['mtime'] = (int)filemtime($path);
+            $idx['notes'][$id] = $meta;
+            return ['id' => $id] + $meta;
+        });
+    }
+
+    /** 노트북을 비밀로: 그 노트북의 노트를 모두 암호화한다 → 암호화한 노트 수 */
+    public function makeSecret(string $nb, array $secretMeta, string $key): int
+    {
+        return $this->mutate(function (array &$idx) use ($nb, $secretMeta, $key) {
+            $i = array_search($nb, array_column($idx['notebooks'], 'id'), true);
+            if ($i === false) throw new RuntimeException('노트북이 없습니다');
+            if (!empty($idx['notebooks'][$i]['secret'])) throw new RuntimeException('이미 비밀 노트북입니다');
+            $plain = [];
+            foreach ($idx['notes'] as $id => $m) {
+                if ($m['notebook'] === $nb && empty($m['missing'])) $plain[(string)$id] = $this->readNote((string)$id, $idx);
+            }
+            $idx['notebooks'][$i]['secret'] = $secretMeta;
+            $this->keys[$nb] = $key;
+            foreach ($plain as $id => $p) {
+                $m = $idx['notes'][$id];
+                $this->writeContent($idx, $id, $m, $p['title'], $p['body']);
+                $idx['notes'][$id] = $m;
+            }
+            @unlink($this->dir . '/search.cache');   // 예전 평문 검색용 사본 지움(다음 검색 때 다시 만듦, 비밀 노트는 빼고)
+            return count($plain);
+        });
+    }
+
+    /** 비밀 풀기: 노트를 모두 평문으로 되돌린다(열쇠 필요) */
+    public function removeSecret(string $nb): int
+    {
+        return $this->mutate(function (array &$idx) use ($nb) {
+            $i = array_search($nb, array_column($idx['notebooks'], 'id'), true);
+            if ($i === false || empty($idx['notebooks'][$i]['secret'])) throw new RuntimeException('비밀 노트북이 아닙니다');
+            if (!isset($this->keys[$nb])) throw new RuntimeException('먼저 잠금을 푸세요', 423);
+            $plain = [];
+            foreach ($idx['notes'] as $id => $m) {
+                if ($m['notebook'] === $nb && empty($m['missing'])) $plain[(string)$id] = $this->readNote((string)$id, $idx);
+            }
+            unset($idx['notebooks'][$i]['secret']);
+            foreach ($plain as $id => $p) {
+                $m = $idx['notes'][$id];
+                $this->writeContent($idx, $id, $m, $p['title'], $p['body']);
+                $idx['notes'][$id] = $m;
+            }
+            return count($plain);
+        });
+    }
+
+    /** 비밀 설정만 바꾸기(잠금 암호 바꾸기) */
+    public function setSecretMeta(string $nb, array $meta): void
+    {
+        $this->mutate(function (array &$idx) use ($nb, $meta) {
+            foreach ($idx['notebooks'] as &$n) if ($n['id'] === $nb && !empty($n['secret'])) $n['secret'] = $meta;
         });
     }
 
@@ -539,16 +669,25 @@ final class Store
         $words = array_values(array_filter(preg_split('/\s+/u', mb_strtolower(trim($q))) ?: [], 'strlen'));
         if (!$words) return [];
         $idx = $this->index();
-        $cache = $this->searchCache($idx);
+        $sec = [];
+        foreach ($idx['notebooks'] as $nb) if (!empty($nb['secret'])) $sec[$nb['id']] = true;
+        $cache = $this->searchCache($idx, $sec);
         $hits = [];
         foreach ($idx['notes'] as $id => $m) {
             $id = (string)$id;
-            if ((bool)$m['trashed'] !== $trash || !empty($m['missing']) || !isset($cache[$id])) continue;
-            $b = $cache[$id];
-            $hay = $m['title'] . "\n" . $b . "\n" . implode(' ', $m['tags']);
+            if ((bool)$m['trashed'] !== $trash || !empty($m['missing'])) continue;
+            if (isset($sec[$m['notebook']])) {
+                if (!isset($this->keys[$m['notebook']])) continue;   // 잠긴 비밀 노트는 찾지 않음
+                try { ['title' => $title, 'body' => $b] = $this->readNote($id, $idx); } catch (Throwable) { continue; }
+                $snip0 = self::snippet($b);
+            } else {
+                if (!isset($cache[$id])) continue;
+                $b = $cache[$id]; $title = $m['title']; $snip0 = $m['snippet'];
+            }
+            $hay = $title . "\n" . $b . "\n" . implode(' ', $m['tags']);
             foreach ($words as $w) if (stripos($hay, $w) === false) continue 2;
             $pos = stripos($b, $words[0]);
-            $snip = $pos === false ? $m['snippet'] : self::snippet(mb_strcut($b, max(0, $pos - 90), 600));
+            $snip = $pos === false ? $snip0 : self::snippet(mb_strcut($b, max(0, $pos - 90), 600));
             $hits[] = ['id' => $id, 'snippet' => $snip];
             if (count($hits) >= $limit) break;
         }
@@ -559,7 +698,7 @@ final class Store
      * 검색용 파일 읽기(+ 바뀐 노트만 다시 읽어 고쳐 쓰기). 돌려주는 값: [노트ID => 본문]
      * 파일 형식: 한 줄에 "ID \t 해시 \t 본문" (본문 속 줄바꿈·탭은 \x01·\x02 로 바꿔 둠)
      */
-    private function searchCache(array $idx): array
+    private function searchCache(array $idx, array $secret = []): array
     {
         $path = $this->dir . '/search.cache';
         $old = [];
@@ -574,7 +713,7 @@ final class Store
         $out = []; $lines = []; $dirty = false;
         foreach ($idx['notes'] as $id => $m) {
             $id = (string)$id;
-            if (!empty($m['missing'])) continue;
+            if (!empty($m['missing']) || isset($secret[$m['notebook']])) continue;   // 비밀 노트는 평문 사본을 만들지 않음
             $key = ($m['hash'] ?? '') !== '' ? $m['hash'] : 't' . ($m['mtime'] ?? 0);
             if (isset($old[$id]) && $old[$id][0] === $key) {
                 $enc = $old[$id][1];
@@ -667,7 +806,7 @@ final class Store
     public function notebookIdInto(array &$idx, string $name): string
     {
         $name = self::cleanTitle($name) ?: '가져온 노트';
-        foreach ($idx['notebooks'] as $nb) if ($nb['name'] === $name) return $nb['id'];
+        foreach ($idx['notebooks'] as $nb) if ($nb['name'] === $name && empty($nb['secret'])) return $nb['id'];
         $nb = ['id' => 'nb-' . bin2hex(random_bytes(4)), 'name' => $name, 'created' => time()];
         $idx['notebooks'][] = $nb;
         return $nb['id'];
@@ -733,6 +872,15 @@ final class Store
                 }
                 $raw = (string)file_get_contents("$dir/$id.txt");
                 $hash = md5($raw);
+                if (Secret::isSealed($raw)) {
+                    // 비밀 노트: 제목·요약은 암호 안에 있으므로 손대지 않고, 내용이 바뀌었는지만 맞춘다
+                    if (!$m) continue;
+                    unset($m['missing']);
+                    $m['mtime'] = $mt;
+                    if (($m['hash'] ?? '') !== $hash) { $m['hash'] = $hash; $m['updated'] = $mt; $m['rev'] = (int)$m['rev'] + 1; }
+                    $idx['notes'][$id] = $m;
+                    continue;
+                }
                 $p = self::parse($raw);
                 $snip = self::snippet($p['body']);
 

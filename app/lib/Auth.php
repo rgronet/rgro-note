@@ -160,6 +160,7 @@ final class Auth
         $d = self::authData($uid);
         if (!empty($d['hash']) && password_verify($new, (string)$d['hash'])) throw new RuntimeException('지금 암호와 다른 암호로 정하세요');
         atomic_write(self::authFile($uid), json_encode(['hash' => password_hash($new, PASSWORD_DEFAULT), 'changed' => time()], JSON_PRETTY_PRINT));
+        Connect::revokeAll($uid);   // 암호를 바꾸면 연결된 기기(다른 PC)도 모두 끊는다
     }
 
     /** 지금 암호가 맞는지 (스스로 바꿀 때 확인용) */
@@ -183,14 +184,14 @@ final class Auth
         $t = is_file($f) ? (json_decode((string)file_get_contents($f), true) ?: []) : [];
         return array_filter($t, fn($r) => ($r['until'] ?? 0) > time() || ($r['last'] ?? 0) > time() - 600);
     }
-    private static function throttleWait(array $keys): int
+    public static function throttleWait(array $keys): int
     {
         $t = self::throttleRead();
         $w = 0;
         foreach ($keys as $k) $w = max($w, (int)($t[$k]['until'] ?? 0) - time());
         return $w;
     }
-    private static function throttleFail(array $keys): void
+    public static function throttleFail(array $keys): void
     {
         $t = self::throttleRead();
         foreach ($keys as $k) {
@@ -295,7 +296,7 @@ final class Auth
         if ($form !== null) $headers[] = 'Content-Type: application/x-www-form-urlencoded;charset=utf-8';
         if (function_exists('curl_init')) {
             $ch = curl_init($url);
-            $o = [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2, CURLOPT_HTTPHEADER => $headers];
+            $o = [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 15, CURLOPT_SSL_VERIFYPEER => true, CURLOPT_SSL_VERIFYHOST => 2, CURLOPT_HTTPHEADER => $headers] + curl_ca_opts();
             if ($form !== null) { $o[CURLOPT_POST] = true; $o[CURLOPT_POSTFIELDS] = http_build_query($form); }
             curl_setopt_array($ch, $o);
             $res = curl_exec($ch);

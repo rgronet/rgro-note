@@ -20,7 +20,12 @@ require APP_DIR . '/lib/Store.php';
 require APP_DIR . '/lib/GoogleAuth.php';
 require APP_DIR . '/lib/Auth.php';
 require APP_DIR . '/lib/Backup.php';
+require APP_DIR . '/lib/Connect.php';
+require APP_DIR . '/lib/Remote.php';
+require APP_DIR . '/lib/RemoteProxy.php';
+require APP_DIR . '/lib/Secret.php';
 
 date_default_timezone_set((string)config('timezone', 'Asia/Seoul'));
 mb_internal_encoding('UTF-8');
-if (PHP_SAPI !== 'cli') start_session();
+// 서버끼리 부르는 요청(기기 연결 토큰, connect.php 의 start·poll)은 세션을 만들지 않는다
+if (PHP_SAPI !== 'cli' && !defined('NO_SESSION') && bearer_token() === '') start_session();

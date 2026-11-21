@@ -9,6 +9,11 @@ session_write_close();
 
 $id   = (string)($_GET['n'] ?? '');
 $name = (string)($_GET['f'] ?? '');
+// 원격 서버 노트의 첨부(r1~노트id): 그 서버에서 받아 그대로 흘려줌 (로컬 모드)
+if (Remote::enabled() && ($user['method'] ?? '') !== 'device') {
+    [$rk, $raw] = RemoteProxy::split($id);
+    if ($rk !== '') RemoteProxy::streamFile($user['uid'], $rk, $raw, $name, !empty($_GET['dl']));
+}
 if (!Store::validId($id)) { http_response_code(404); exit; }
 
 $store = new Store($user['uid']);

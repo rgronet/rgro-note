@@ -5,7 +5,7 @@
   const CSRF = $('meta[name=csrf]').content;
   const app = $('#app');
   // ?n=노트ID 로 열린 새 창(목록 더블클릭): 그 노트 하나만 전체화면 편집
-  const POPUP = (() => { const n = new URLSearchParams(location.search).get('n'); return n && /^[\w-]{1,40}$/.test(n) ? n : null; })();
+  const POPUP = (() => { const n = new URLSearchParams(location.search).get('n'); return n && /^(r\d{1,3}~)?[\w-]{1,64}$/.test(n) ? n : null; })();
   // 창끼리 "노트가 바뀌었다" 알림 (새 창에서 저장 → 원래 창 목록·내용 갱신)
   const sync = 'BroadcastChannel' in window ? new BroadcastChannel('note-sync') : null;
   const isMobile = () => matchMedia('(max-width: 767px)').matches;
@@ -20,10 +20,12 @@
   };
 
   // ---------- 서버 ----------
+  const KEYS = new Map();   // 비밀 노트북 열쇠 [노트북id → base64] (메모리에만)
   async function call(a, { params, json, form, keepalive } = {}) {
     let url = 'api.php?a=' + encodeURIComponent(a);
     if (params) url += '&' + new URLSearchParams(params);
     const opt = { headers: { 'X-CSRF-Token': CSRF }, credentials: 'same-origin', keepalive: !!keepalive };
+    if (KEYS.size) opt.headers['X-Note-Keys'] = btoa(JSON.stringify(Object.fromEntries(KEYS)));
     if (json) { opt.method = 'POST'; opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(json); }
     if (form) { opt.method = 'POST'; opt.body = form; }
     const r = await fetch(url, opt);
@@ -56,6 +58,19 @@
   }
   const fileUrl = (id, name, dl) => `file.php?n=${encodeURIComponent(id)}&f=${encodeURIComponent(name)}${dl ? '&dl=1' : ''}`;
   const nbName = id => (S.notebooks.find(n => n.id === id) || {}).name || '';
+  // 원격 서버(로컬 모드에서 붙인 서버)의 노트·노트북은 id 앞에 서버 표시(r1~)가 붙어 온다 (app/lib/RemoteProxy.php)
+  const rkOf = id => { const m = /^(r\d{1,3})~/.exec(id || ''); return m ? m[1] : ''; };
+  const rgroup = k => (S.rgroups || []).find(g => g.key === k);
+  const hasRemote = () => !!(S.rgroups && S.rgroups.length);
+  const placeLabel = k => k ? '☁ ' + ((rgroup(k) || {}).label || k) : '🔒 내 PC';
+  const nbLabel = id => (rkOf(id) && hasRemote() ? '☁ ' : '') + nbName(id);
+  /** 아직 아무것도 안 쓴 새 노트면 저장 위치(내 PC ↔ 서버)를 바꿀 수 있다(지우고 그쪽에 새로 만듦) */
+  function canRelocate() {
+    const c = S.cur;
+    if (!c || S.createdEmpty !== c.id || (c.files || []).length || (c.title || '').trim()) return false;
+    try { return !NoteEditor.get().trim(); } catch { return false; }
+  }
+  const CROSS_MSG = '다른 저장 위치(내 PC ↔ 서버)로는 아직 옮길 수 없습니다';
   // 바탕화면 프로그램(RgroNote.exe) 안에서는 바깥 http(s) 링크를 rgronote: 로 넘겨 PC 기본 브라우저(평소 프로필)로 연다
   const DESKTOP = document.documentElement.dataset.desktop === '1';
   if (DESKTOP) {
@@ -88,6 +103,9 @@
     S.notes = new Map(j.notes.map(n => [n.id, n]));
     S.user = j.user;
     S.uploadMax = j.uploadMax;
+    S.features = j.features || {};
+    S.rgroups = Array.isArray(j.remotes) ? j.remotes : [];   // 붙인 원격 서버 묶음 (순서·상태)
+    checkNags(j);
     S.macros = Array.isArray(j.macros) ? j.macros : MACRO_DEFAULT;
     renderMacros();
     S.loaded = true;   // 이전에는 목록이 비어 있으면 "불러오는 중…"
@@ -119,11 +137,26 @@
     $('#cnt-att').textContent = live.filter(n => n.att).length || '';
     $('#cnt-trash').textContent = S.notes.size - live.length || '';
     const v = S.view;
-    $('#nb-list').innerHTML = S.notebooks.map(nb => {
+    const nbItem = nb => {
       const c = live.filter(n => n.notebook === nb.id).length;
       const act = v.type === 'notebook' && v.id === nb.id ? ' active' : '';
-      return `<a href="#" class="nav-item sub${act}" data-view="notebook" data-id="${esc(nb.id)}"><span class="name">${esc(nb.name)}</span><span class="cnt">${c}</span></a>`;
-    }).join('');
+      return `<a href="#" class="nav-item sub${act}" data-view="notebook" data-id="${esc(nb.id)}"><span class="name">${nb.secret ? (nb.unlocked ? '🔓 ' : '🔐 ') : ''}${esc(nb.name)}</span><span class="cnt">${c}</span></a>`;
+    };
+    if (!hasRemote()) $('#nb-list').innerHTML = S.notebooks.map(nbItem).join('');
+    else {
+      // 🔒 내 PC 노트북 → ☁ 원격 서버별 (원격 묶음은 끌어서 순서를 바꿈)
+      const RS = { ok: ['ok', '●', '연결됨'], login: ['login', '⚠', '다시 로그인 필요'], offline: ['offline', '○', '연결 안 됨'], old: ['old', '⚠', '서버 버전 낮음'] };
+      let h = '<div class="nb-grp local">🔒 내 PC</div>' + S.notebooks.filter(nb => !rkOf(nb.id)).map(nbItem).join('');
+      for (const g of S.rgroups) {
+        const [cls, dot, txt] = RS[g.state] || RS.offline;
+        h += `<div class="nb-grp remote" draggable="true" data-remote="${esc(g.key)}" title="${esc(g.url)} · 끌어서 순서 바꾸기">`
+          + `<span class="name">☁ ${esc(g.label)}</span><span class="rm-st ${cls}" title="${esc(txt + (g.msg ? ': ' + g.msg : ''))}">${dot}</span>`
+          + (g.state === 'ok' ? `<button type="button" class="icon" data-act="nb-add" data-remote="${esc(g.key)}" title="이 서버에 노트북 추가">＋</button>` : '') + '</div>';
+        h += S.notebooks.filter(nb => rkOf(nb.id) === g.key).map(nbItem).join('');   // 끊겨도 사본이 있으면 읽기 전용으로 보임
+        if (g.state !== 'ok') h += `<div class="rm-msg">${esc(txt)}${g.cached ? ` · 읽기 전용 사본(${esc(fmtDate(g.cached))})` : ''} <button type="button" class="text-btn" data-act="rm-fix" data-key="${esc(g.key)}">${g.state === 'login' ? '다시 로그인' : '다시 시도'}</button></div>`;
+      }
+      $('#nb-list').innerHTML = h;
+    }
     const tags = new Map();
     live.forEach(n => n.tags.forEach(t => tags.set(t, (tags.get(t) || 0) + 1)));
     $('#cnt-tags').textContent = tags.size || '';
@@ -148,9 +181,15 @@
 
     const sel = $('#ed-nb');
     const cur = sel.value;
-    sel.innerHTML = S.notebooks.map(nb => `<option value="${esc(nb.id)}">${esc(nb.name)}</option>`).join('');
+    const opt = nb => `<option value="${esc(nb.id)}">${esc(nb.name)}</option>`;
+    sel.innerHTML = !hasRemote() ? S.notebooks.map(opt).join('')
+      : ['', ...S.rgroups.filter(g => g.state === 'ok').map(g => g.key)]
+          .map(k => `<optgroup label="${esc(placeLabel(k))}">${S.notebooks.filter(nb => rkOf(nb.id) === k).map(opt).join('')}</optgroup>`).join('');
     sel.value = S.cur ? S.cur.notebook : cur;
+    markNbOptions();
     renderNbLabel();
+    renderNewBtn();
+    renderScope();
   }
 
   // 편집 막대 왼쪽: 지금 노트가 들어 있는 노트북 이름 (누르면 ⋯ 메뉴의 노트북 고르기)
@@ -159,7 +198,10 @@
     lb.hidden = !c;
     if (!c) return;
     const name = c.trashed ? '휴지통' : (nbName(c.notebook) || '노트북 없음');
-    lb.textContent = '📁 ' + name;
+    const k = rkOf(c.id);
+    lb.textContent = hasRemote() ? `${placeLabel(k)} · ${name}` : '📁 ' + name;   // 저장 위치가 늘 보이게
+    lb.classList.toggle('remote', !!k);
+    lb.title = k ? `서버(${(rgroup(k) || {}).url || ''})에 저장되는 노트 · 눌러서 노트북 바꾸기` : '이 노트의 노트북 (눌러서 옮기기)';
     lb.disabled = !!c.trashed;
   }
 
@@ -183,6 +225,7 @@
   }
   $('#sort').value = S.sort.key + ':' + S.sort.dir;
   $('#sort').addEventListener('change', e => { const [k, d] = e.target.value.split(':'); setSort(k, d); });
+  $('#q-scope').addEventListener('change', () => $('#q').dispatchEvent(new Event('input')));
 
   const dayStart = s => s ? new Date(s + 'T00:00:00').getTime() / 1000 : null;
   const dayEnd = s => s ? new Date(s + 'T23:59:59').getTime() / 1000 : null;
@@ -379,33 +422,37 @@
 
   function itemHtml(n) {
     const { table, showNb, dateKey } = listCtx;
-    const snip = (S.hits && S.hits.get(n.id)) || n.snippet || '';
+    const snip = n.locked ? '잠금을 풀면 보입니다' : ((S.hits && S.hits.get(n.id)) || n.snippet || '');
     const cls = [S.cur && S.cur.id === n.id ? 'active' : '', S.sel && S.sel.has(n.id) ? 'sel' : ''].filter(Boolean).join(' ');
     const act = cls ? ` class="${cls}"` : '';
-    const title = hlHtml(n.title || '제목 없음');
+    const title = n.locked ? '🔐 잠긴 노트' : hlHtml(n.title || '제목 없음');
     const marks = markHtml(n);
     // 태그는 하나씩 따로(누르면 그 태그만 보기)
     const tags = n.tags.map(t => `<span class="tg-i" data-tag="${esc(t)}">#${esc(t)}</span>`).join(' ');
     if (table) {
-      return `<li data-id="${esc(n.id)}"${act}${n.trashed ? '' : ' draggable="true"'}>
+      return `<li data-id="${esc(n.id)}"${act}${n.trashed || n.ro ? '' : ' draggable="true"'}>
         <div class="mk">${marks}</div>
         <div class="d" title="${fmtDate(n.created, true)}">${fmtDay(n.created)}</div>
         <div class="d" title="${fmtDate(n.updated, true)}">${fmtDay(n.updated)}</div>
         <div class="t${n.title ? '' : ' untitled'}">${title}</div>
         <div class="s">${hlHtml(snip)}</div>
-        <div class="nb">${esc(nbName(n.notebook))}</div>
+        <div class="nb">${esc(nbLabel(n.notebook))}</div>
         <div class="tg">${tags}</div>
       </li>`;
     }
-    return `<li data-id="${esc(n.id)}"${act}${n.trashed ? '' : ' draggable="true"'}>
+    return `<li data-id="${esc(n.id)}"${act}${n.trashed || n.ro ? '' : ' draggable="true"'}>
       <div class="t${n.title ? '' : ' untitled'}">${title}</div>
       <div class="s">${hlHtml(snip)}</div>
-      <div class="m"><span title="${dateKey === 'created' ? '생성' : '수정'} ${fmtDate(n[dateKey], true)}">${dateKey === 'created' ? '생성 ' : ''}${fmtDate(n[dateKey])}</span>${showNb ? `<span>${esc(nbName(n.notebook))}</span>` : ''}${marks ? `<span class="mk">${marks}</span>` : ''}${tags ? `<span>${tags}</span>` : ''}</div>
+      <div class="m"><span title="${dateKey === 'created' ? '생성' : '수정'} ${fmtDate(n[dateKey], true)}">${dateKey === 'created' ? '생성 ' : ''}${fmtDate(n[dateKey])}</span>${showNb ? `<span>${esc(nbLabel(n.notebook))}</span>` : ''}${marks ? `<span class="mk">${marks}</span>` : ''}${tags ? `<span>${tags}</span>` : ''}</div>
     </li>`;
   }
 
   /** 목록의 즐겨찾기(★)·고정(📌) 표시 (휴지통에서는 안 보임) */
   function markHtml(n) {
+    const rm = rkOf(n.id) && hasRemote() ? `<span class="mk-rm" title="${esc(placeLabel(rkOf(n.id)))} 에 저장">☁</span>` : '';
+    return rm + markHtml0(n);
+  }
+  function markHtml0(n) {
     const [img, other] = n.att || [0, 0];
     const att = (img ? `<span class="mk-att" title="이미지 ${img}개">${ICON.image}</span>` : '')
       + (other ? `<span class="mk-att" title="첨부파일 ${other}개">${ICON.clip}</span>` : '');
@@ -501,6 +548,202 @@
     e.preventDefault();
     copyListRows();
   });
+  // ---------- 비밀 노트북 (로컬 모드, 6단계) ----------
+  // 열쇠는 이 화면 메모리(KEYS)에만 두고 요청마다 보낸다. 10분 동안 안 쓰거나 새로고침하면 잊는다(다시 잠김).
+  const isSecretNb = id => !!(S.notebooks.find(n => n.id === id) || {}).secret;
+  const LOCK_MIN = 10;
+  let lockTimer = null;
+  function touchLock() {
+    clearTimeout(lockTimer);
+    if (KEYS.size) lockTimer = setTimeout(() => lockAll(`${LOCK_MIN}분 동안 쓰지 않아 비밀 노트북을 잠갔습니다`).catch(fail), LOCK_MIN * 60000);
+  }
+  ['mousedown', 'keydown', 'touchstart'].forEach(t => document.addEventListener(t, () => { if (KEYS.size) touchLock(); }, true));
+  async function lockNb(id, msg) {
+    if (!KEYS.has(id)) return;
+    await flush();
+    KEYS.delete(id);
+    if (S.cur && S.cur.notebook === id) { S.cur = null; S.createdEmpty = null; renderEditor(); }
+    await loadState();
+    toast(msg || `"${nbName(id)}" 을 잠갔습니다`);
+  }
+  async function lockAll(msg) {
+    if (!KEYS.size) return;
+    await flush();
+    const was = [...KEYS.keys()];
+    KEYS.clear();
+    if (S.cur && was.includes(S.cur.notebook)) { S.cur = null; S.createdEmpty = null; renderEditor(); }
+    await loadState();
+    if (msg) toast(msg);
+  }
+
+  /** 잠금 암호 입력 창. 돌려주는 값: 넣은 암호(또는 true), 취소하면 null */
+  function secretDlg({ title, msg, two = false, pw = true, recovery = '', okText = '확인' }) {
+    return new Promise(resolve => {
+      const d = $('#secret-dlg'), f = $('#secret-form');
+      $('#secret-title').textContent = title;
+      $('#secret-msg').innerHTML = msg;
+      $('#sec-l1').hidden = !pw; $('#sec-l2').hidden = !two;
+      $('#sec-pw1').value = ''; $('#sec-pw2').value = '';
+      $('#sec-pw1').autocomplete = two ? 'new-password' : 'current-password';
+      $('#sec-rc').hidden = !recovery; $('#sec-rc').textContent = recovery;
+      $('#sec-ack').hidden = !recovery; $('#sec-ack-cb').checked = false;
+      $('#sec-err').hidden = true; $('#sec-ok').textContent = okText;
+      const done = v => { f.onsubmit = null; d.onclose = null; d.close(); resolve(v); };
+      f.onsubmit = ev => {
+        ev.preventDefault();
+        const err = m => { $('#sec-err').textContent = m; $('#sec-err').hidden = false; };
+        if (recovery && !$('#sec-ack-cb').checked) return err('복구 키를 적어 두었는지 확인해 주세요');
+        if (!pw) return done(true);
+        const a = $('#sec-pw1').value;
+        if (!a) return err('잠금 암호를 넣으세요');
+        if (two && a.length < 4) return err('4자 이상으로 하세요');
+        if (two && a !== $('#sec-pw2').value) return err('두 번 넣은 암호가 다릅니다');
+        done(a);
+      };
+      d.onclose = () => { f.onsubmit = null; resolve(null); };
+      d.showModal();
+      if (pw) $('#sec-pw1').focus();
+    });
+  }
+  /** 잠금 풀기 (이미 풀려 있으면 바로 true) */
+  async function unlockNb(id) {
+    if (KEYS.has(id)) return true;
+    for (;;) {
+      const pw = await secretDlg({ title: `🔐 ${nbName(id)} — 잠금 풀기`, msg: `잠금 암호(또는 복구 키)를 넣으세요. ${LOCK_MIN}분 동안 안 쓰면 다시 잠깁니다.` });
+      if (!pw) return false;
+      try {
+        const j = await post('secret_unlock', { nb: id, password: pw });
+        KEYS.set(id, j.key); touchLock();
+        await loadState();
+        return true;
+      } catch (e) { toast(e.message); if (/막았습니다/.test(e.message)) return false; }
+    }
+  }
+  async function secretCreate(id) {
+    const name = nbName(id);
+    if (!confirm(`"${name}" 노트북을 비밀 노트북으로 만듭니다.\n\n· 노트 제목·본문을 암호화해서 이 PC 에 저장합니다.\n· 열 때 잠금 암호를 넣고, ${LOCK_MIN}분 동안 안 쓰면 다시 잠깁니다.\n· 잠금 암호를 잊으면 복구 키로만 열 수 있습니다(둘 다 잃으면 되살릴 수 없음).\n· 첨부 파일(그림 등)은 암호화되지 않습니다.\n· 비밀 노트는 서버로 옮길 수 없습니다.\n\n계속할까요?`)) return;
+    const pw = await secretDlg({ title: `🔐 ${name} — 잠금 암호 정하기`, msg: '로그인 암호와 다른 암호를 권합니다(4자 이상).', two: true });
+    if (!pw) return;
+    await flush();
+    const j = await post('secret_create', { nb: id, password: pw });
+    KEYS.set(id, j.key); touchLock();
+    await secretDlg({ title: '복구 키 — 지금 꼭 적어 두세요', msg: '잠금 암호를 잊었을 때 이 키로 열 수 있습니다.<br><b>이 창을 닫으면 다시 볼 수 없습니다.</b> 종이에 적거나 안전한 곳에 보관하세요.', pw: false, recovery: j.recovery, okText: '적어 두었습니다' });
+    await loadState();
+    toast(`비밀 노트북으로 만들었습니다 (노트 ${j.count}개 암호화)`);
+  }
+  async function secretChange(id) {
+    if (!(await unlockNb(id))) return;
+    const pw = await secretDlg({ title: `🔑 ${nbName(id)} — 새 잠금 암호`, msg: '복구 키는 그대로입니다.', two: true });
+    if (!pw) return;
+    await post('secret_change', { nb: id, password: pw });
+    toast('잠금 암호를 바꿨습니다');
+  }
+  async function secretRemove(id) {
+    if (!(await unlockNb(id))) return;
+    if (!confirm(`"${nbName(id)}" 의 암호화를 풀어 보통 노트북으로 되돌릴까요?\n노트가 다시 평문 txt 로 저장됩니다.`)) return;
+    await flush();
+    const j = await post('secret_remove', { nb: id });
+    KEYS.delete(id);
+    await loadState();
+    toast(`보통 노트북으로 되돌렸습니다 (노트 ${j.count}개)`);
+  }
+  function secretMenu(id) {
+    if (!(S.features && S.features.secret) || rkOf(id)) return [];
+    const nb = S.notebooks.find(x => x.id === id) || {};
+    if (!nb.secret) return ['-', { label: '🔐 비밀 노트북으로 만들기', run: () => secretCreate(id) }];
+    return KEYS.has(id) ? ['-',
+      { label: '🔒 지금 잠그기', run: () => lockNb(id) },
+      { label: '🔑 잠금 암호 바꾸기', run: () => secretChange(id) },
+      { label: '🔓 비밀 풀기 (암호화 해제)', run: () => secretRemove(id) },
+    ] : ['-', { label: '🔓 잠금 풀기', run: () => unlockNb(id) }];
+  }
+
+  // ---------- 다른 저장 위치(내 PC ↔ 서버)로 옮기기 (4단계) ----------
+  /** 옮길 수 있는 노트북: 같은 저장 위치 + (옮길 수 있는 노트면) 연결된 다른 저장 위치 */
+  const moveTargets = n => S.notebooks.filter(nb => !nb.ro && (rkOf(nb.id) === rkOf(n.id)
+    || (!n.ro && !isSecretNb(n.notebook) && (!rkOf(nb.id) || (rgroup(rkOf(nb.id)) || {}).state === 'ok'))));
+  async function crossMove(ids, nb) {
+    ids = ids.filter(id => { const n = S.notes.get(id); return n && !n.trashed && !n.ro && rkOf(id) !== rkOf(nb); });
+    if (!ids.length) return false;
+    if (ids.some(id => isSecretNb((S.notes.get(id) || {}).notebook))) { toast('비밀 노트북의 노트는 다른 저장 위치로 옮길 수 없습니다'); return false; }
+    if (isSecretNb(nb) && !(await unlockNb(nb))) return false;
+    const tk = rkOf(nb), from = placeLabel(rkOf(ids[0]));
+    const what = ids.length > 1 ? `노트 ${ids.length}개` : `"${(S.notes.get(ids[0]) || {}).title || '제목 없음'}"`;
+    const msg = tk
+      ? `⚠ ${what}를 ${placeLabel(tk)} 서버의 "${nbName(nb)}" 노트북으로 올립니다.\n\n· 노트와 첨부가 서버(${(rgroup(tk) || {}).url || ''})에 저장됩니다.\n· ${from} 의 원래 노트는 휴지통으로 갑니다.\n· 아이디·암호 같은 중요한 정보가 들어 있지 않은지 확인하세요.\n\n올릴까요?`
+      : `${what}를 🔒 내 PC 의 "${nbName(nb)}" 노트북으로 가져옵니다.\n(첨부·날짜·태그 그대로, ${from} 의 원래 노트는 휴지통으로)\n\n가져올까요?`;
+    if (!confirm(msg)) return false;
+    await flush();
+    toast('옮기는 중…');
+    const j = await post('move_cross', { ids, notebook: nb });
+    const cur = S.cur && j.moved.find(m => m.from === S.cur.id);
+    if (cur) { S.cur = null; S.createdEmpty = null; renderEditor(); }
+    clearSel();
+    await loadState();
+    if (cur) await openNote(cur.note.id);
+    toast(`${j.moved.length}개 옮겼습니다` + (j.failed.length ? ` · ${j.failed.length}개 못 옮김: ${j.failed[0].error}` : ''));
+    return true;
+  }
+
+  // ---------- 검색 범위 (원격을 붙였을 때) ----------
+  function renderScope() {
+    const s = $('#q-scope');
+    if (!s) return;
+    s.hidden = !hasRemote();
+    if (!hasRemote()) return;
+    const cur = s.value || 'all';
+    s.innerHTML = '<option value="all">전체</option><option value="local">🔒 내 PC</option>'
+      + S.rgroups.filter(g => g.state === 'ok').map(g => `<option value="${esc(g.key)}">☁ ${esc(g.label)}</option>`).join('');
+    s.value = [...s.options].some(o => o.value === cur) ? cur : 'all';
+  }
+  /** 비밀 노트북을 보고 있으면 검색어를 서버로 보내지 않는다(내 PC 만) */
+  const searchScope = () => (S.view.type === 'notebook' && isSecretNb(S.view.id)) ? 'local' : (hasRemote() ? ($('#q-scope').value || 'all') : 'all');
+
+  // ---------- 로컬 모드 알림: 백업 · 동기화 폴더 ----------
+  function checkNags(j) {
+    if (S.nagged || !(j.features && j.features.local)) return;
+    S.nagged = true;
+    if (j.syncFolder && !pref.get('syncWarned', false)) {
+      alert(`노트 폴더가 ${j.syncFolder} 동기화 폴더 안에 있습니다.\n\n이대로면 내 PC 노트 파일이 그 클라우드에도 올라갑니다.\n"중요한 정보는 내 PC 에만" 두려면 알지로 노트 폴더를 동기화 폴더 밖(예: D:\\알지로노트)으로 옮기세요.`);
+      pref.set('syncWarned', true);
+    }
+    const days = j.lastBackup ? Math.floor((Date.now() / 1000 - j.lastBackup) / 86400) : null;
+    const today = new Date().toDateString();
+    if (j.notes.filter(n => !rkOf(n.id)).length >= 10 && (days === null || days >= 30) && pref.get('backupNag', '') !== today) {
+      $('#nag-msg').textContent = days === null ? '아직 백업한 적이 없습니다. 내 PC 노트는 이 PC 에만 있어서 고장 나면 잃습니다.' : `마지막 백업이 ${days}일 전입니다. 내 PC 노트는 이 PC 에만 있습니다.`;
+      $('#nag').hidden = false;
+    }
+  }
+
+  // ---------- 사이드바 원격 서버 묶음을 끌어서 순서 바꾸기 (내 PC 는 늘 맨 위) ----------
+  let grpDrag = null;
+  $('#side').addEventListener('dragstart', e => {
+    const g = e.target.closest && e.target.closest('.nb-grp.remote');
+    if (!g) return;
+    grpDrag = g.dataset.remote;
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', g.textContent.trim());
+  });
+  $('#side').addEventListener('dragover', e => {
+    if (!grpDrag) return;
+    const g = e.target.closest('.nb-grp.remote');
+    $$('.nb-grp.drop-on').forEach(x => { if (x !== g) x.classList.remove('drop-on'); });
+    if (g && g.dataset.remote !== grpDrag) { e.preventDefault(); g.classList.add('drop-on'); }
+  });
+  $('#side').addEventListener('drop', async e => {
+    if (!grpDrag) return;
+    const g = e.target.closest('.nb-grp.remote'), from = grpDrag;
+    grpDrag = null;
+    $$('.nb-grp.drop-on').forEach(x => x.classList.remove('drop-on'));
+    if (!g || g.dataset.remote === from) return;
+    e.preventDefault();
+    const all = S.rgroups.map(x => x.key), down = all.indexOf(from) < all.indexOf(g.dataset.remote);
+    const keys = all.filter(k => k !== from);
+    keys.splice(keys.indexOf(g.dataset.remote) + (down ? 1 : 0), 0, from);
+    try { await post('remote_order', { keys }); await loadState(); } catch (err) { fail(err); }
+  });
+  $('#side').addEventListener('dragend', () => { grpDrag = null; $$('.nb-grp.drop-on').forEach(x => x.classList.remove('drop-on')); });
+
   // ---------- 노트를 끌어서 왼쪽 노트북에 놓으면 그 노트북으로 옮기기 (한 번 물어봄) ----------
   // 고른 노트(Shift·Ctrl+클릭, Ctrl+A) 위에서 끌면 고른 것 모두, 아니면 끈 노트 하나
   let dragIds = null;
@@ -541,7 +784,13 @@
     const ids = dragIds || [];
     dragIds = null;
     const nb = t.dataset.id, name = nbName(nb);
-    const move = ids.filter(id => { const n = S.notes.get(id); return n && !n.trashed && n.notebook !== nb; });
+    let move = ids.filter(id => { const n = S.notes.get(id); return n && !n.trashed && n.notebook !== nb; });
+    if (move.some(id => rkOf(id) !== rkOf(nb))) {
+      // 다른 저장 위치: 모두 다른 위치면 확인 창을 거쳐 옮기고, 섞여 있으면 나눠서 하게
+      if (move.every(id => rkOf(id) !== rkOf(nb))) { await crossMove(move, nb); return; }
+      toast('내 PC 노트와 서버 노트를 한꺼번에 옮길 수는 없습니다. 나눠서 옮기세요');
+      return;
+    }
     if (!move.length) { toast(`이미 "${name}" 노트북에 있습니다`); return; }
     const what = move.length > 1 ? `노트 ${move.length.toLocaleString()}개를` : `"${(S.notes.get(move[0]) || {}).title || '제목 없음'}" 노트를`;
     if (!confirm(`${what} "${name}" 노트북으로 옮길까요?`)) return;
@@ -792,7 +1041,7 @@
       resetList();
       if (!q) { S.hits = null; renderList(); applyHL(); return; }
       try {
-        const j = await get('search', { q, trash: S.view.type === 'trash' ? '1' : '' });
+        const j = await get('search', { q, trash: S.view.type === 'trash' ? '1' : '', scope: searchScope() });
         if (seq !== S.searchSeq) return;
         S.hits = new Map(j.hits.map(h => [h.id, h.snippet]));
         renderList();
@@ -836,6 +1085,8 @@
   // ---------- 노트 열기 ----------
   async function openNote(id) {
     if (S.cur && S.cur.id === id) { if (isMobile()) showEditor(); return; }
+    const m0 = S.notes.get(id);
+    if (m0 && m0.locked && !(await unlockNb(m0.notebook))) return;   // 잠긴 비밀 노트: 먼저 잠금 풀기
     await flush();
     await cleanupEmpty();
     const seq = ++S.openSeq;
@@ -859,20 +1110,20 @@
     const bar = ['#btn-more', '#btn-macro', '#macro-bar', '#btn-pin', '#btn-fix', '#btn-trash', '#btn-restore', '#btn-purge', '#save-state'];
     renderNbLabel();
     if (!c) { bar.forEach(s => $(s).hidden = true); S.base = null; $('#find-bar').hidden = true; NoteEditor.highlight([]); return; }
-    const tr = !!c.trashed;
-    $('#btn-more').hidden = false; $('#ed-nb').value = c.notebook; $('#ed-nb').disabled = tr;
-    $('#btn-pin').hidden = tr; $('#btn-fix').hidden = tr; renderMarkBtns();
-    $('#btn-macro').hidden = tr; $('#macro-bar').hidden = tr;
-    $('#find-repl-btn').hidden = tr; if (tr) setReplOpen(false);
-    $('#btn-trash').hidden = tr;
+    const tr = !!c.trashed, ro = tr || !!c.ro;   // ro: 휴지통 노트, 연결이 끊긴 서버의 사본 → 보기만
+    $('#btn-more').hidden = false; $('#ed-nb').value = c.notebook; $('#ed-nb').disabled = ro;
+    $('#btn-pin').hidden = ro; $('#btn-fix').hidden = ro; renderMarkBtns();
+    $('#btn-macro').hidden = ro; $('#macro-bar').hidden = ro;
+    $('#find-repl-btn').hidden = ro; if (ro) setReplOpen(false);
+    $('#btn-trash').hidden = ro;
     $('#btn-restore').hidden = !tr; $('#btn-purge').hidden = !tr;
-    $('#save-state').hidden = false; $('#save-state').textContent = '';
-    $('#ed-title').value = c.title; $('#ed-title').readOnly = tr;
+    $('#save-state').hidden = false; $('#save-state').textContent = c.ro ? '읽기 전용 사본 (서버 연결 안 됨)' : '';
+    $('#ed-title').value = c.title; $('#ed-title').readOnly = ro;
     closePops(); renderTagPick();
     // 휴지통 노트는 읽기 전용 보기, 나머지는 바로 편집
-    $('#ed-wysiwyg').hidden = tr;
-    $('#ed-view').hidden = !tr;
-    if (tr) { renderMd(); S.base = null; setTimeout(applyHL, 0); }
+    $('#ed-wysiwyg').hidden = ro;
+    $('#ed-view').hidden = !ro;
+    if (ro) { renderMd(); S.base = null; setTimeout(applyHL, 0); }
     else {
       // 기본 보기 = 소스(txt 그대로). 에디터(위지윅)에는 그 탭을 누를 때 넣는다(빠르고 목록 스크롤이 안 움직임)
       S.base = { title: c.title, md: NoteEditor.openSource(c.body), tags: [...c.tags] };
@@ -888,7 +1139,7 @@
 
   function renderMeta() {
     const c = S.cur;
-    $('#ed-meta').textContent = `만든 날 ${fmtDate(c.created, true)} · 수정 ${fmtDate(c.updated, true)}${c.trashed ? ' · 휴지통' : ''}`;
+    $('#ed-meta').textContent = `만든 날 ${fmtDate(c.created, true)} · 수정 ${fmtDate(c.updated, true)}${c.trashed ? ' · 휴지통' : ''}${c.ro ? ' · 읽기 전용 사본' : ''}`;
   }
 
   // 휴지통 노트 보기 (읽기 전용)
@@ -1473,7 +1724,22 @@
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && (!$('#tag-drop').hidden || !$('#ed-menu').hidden || !$('#macro-menu').hidden)) { closePops(); e.stopImmediatePropagation(); }
   }, true);
-  $('#ed-nb').addEventListener('change', e => { closePops(); saveFields({ notebook: e.target.value }).then(() => toast('노트북을 옮겼습니다')).catch(fail); });
+  $('#ed-nb').addEventListener('change', e => {
+    closePops();
+    const nb = e.target.value, c = S.cur;
+    if (c && rkOf(nb) !== rkOf(c.id)) {
+      // 빈 새 노트는 지우고 그쪽에 새로 만듦(쓰기 전에 저장 위치 바로잡기). 쓴 노트는 아직 옮길 수 없음
+      if (canRelocate()) newNote(nb).then(() => toast(`${placeLabel(rkOf(nb))} 에 새로 만들었습니다`)).catch(fail);
+      else { e.target.value = c.notebook; crossMove([c.id], nb).catch(fail); }   // 확인 창 → 첨부째 옮기고 원래 노트는 휴지통
+      return;
+    }
+    saveFields({ notebook: nb }).then(() => toast('노트북을 옮겼습니다')).catch(fail);
+  });
+  /** ⋯ 메뉴의 노트북 목록: 다른 저장 위치는 고를 수 없게(빈 새 노트는 고를 수 있음) */
+  function markNbOptions() {
+    const c = S.cur, free = canRelocate();
+    $$('#ed-nb option').forEach(o => { o.disabled = !!c && !free && rkOf(o.value) !== rkOf(c.id) && (!!c.ro || isSecretNb(c.notebook)); });
+  }
   document.addEventListener('keydown', e => {
     // Ctrl+H: 찾기·바꾸기
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'h' && S.cur && !S.cur.trashed && !$('#ed-body').hidden && !document.querySelector('dialog[open]')) {
@@ -1528,6 +1794,10 @@
     const c = S.cur;
     if (!c || c.trashed) throw new Error('노트가 없습니다');
     if (S.uploadMax && f.size > S.uploadMax) throw new Error(`${f.name}: 파일이 너무 큽니다`);
+    if (isSecretNb(c.notebook) && !S.attWarned) {
+      if (!confirm('비밀 노트북의 첨부 파일(그림·파일)은 암호화되지 않습니다.\n그대로 올릴까요?')) throw new Error('올리기를 취소했습니다');
+      S.attWarned = true;
+    }
     const fd = new FormData();
     fd.append('id', c.id);
     fd.append('file', f, f.name);
@@ -1582,7 +1852,12 @@
   // ---------- 버튼 ----------
   document.addEventListener('click', async e => {
     const nav = e.target.closest('[data-view]');
-    if (nav) { e.preventDefault(); setView({ type: nav.dataset.view, id: nav.dataset.id }); return; }
+    if (nav) {
+      e.preventDefault();
+      if (nav.dataset.view === 'notebook' && isSecretNb(nav.dataset.id) && !KEYS.has(nav.dataset.id) && !(await unlockNb(nav.dataset.id))) return;
+      setView({ type: nav.dataset.view, id: nav.dataset.id });
+      return;
+    }
     // 목록의 태그 / 목록 위 태그 조건을 누르면 조건을 넣거나 뺀다
     const tg = e.target.closest('#notes .tg-i, #list-title .flt-tag');
     if (tg) { await toggleTagFilter(tg.dataset.tag); return; }
@@ -1601,6 +1876,16 @@
     try {
       switch (b.dataset.act) {
         case 'new': await newNote(); break;
+        case 'sec-cancel': $('#secret-dlg').close(); break;
+        case 'nag-close': pref.set('backupNag', new Date().toDateString()); $('#nag').hidden = true; break;
+        case 'nag-backup': $('#nag').hidden = true; { const bo = document.querySelector('[data-act="backup-open"]'); if (bo) bo.click(); } break;
+        case 'new-pick': { const r = b.getBoundingClientRect(); openCtx(r.left, r.bottom + 2, newPickItems()); break; }
+        case 'rm-fix': {
+          const g = rgroup(b.dataset.key);
+          if (g && g.state === 'login') { await showUserInfo(); await loadRemotes(); openRemoteAdd(g.key); }
+          else { toast('다시 연결하는 중…'); await loadState(); const g2 = rgroup(b.dataset.key); toast(g2 && g2.state === 'ok' ? '연결했습니다' : '아직 연결되지 않습니다'); }
+          break;
+        }
         case 'more': loadMore(); break;
         case 'toggle-search': setSearchOpen($('#search-bar').hidden, true); break;
         case 'tag-more': {
@@ -1616,7 +1901,7 @@
           closePops(open ? 'menu' : undefined);
           $('#ed-menu').hidden = !open;
           b.setAttribute('aria-expanded', String(open));
-          if (open) renderNoteInfo();
+          if (open) { renderNoteInfo(); markNbOptions(); }
           break;
         }
         case 'note-share': closePops(); await noteShare(); break;
@@ -1637,6 +1922,11 @@
         case 'fix': await saveFields({ fixed: !S.cur.fixed }); toast(S.cur && S.cur.fixed ? '목록 맨 위에 고정했습니다' : '고정을 풀었습니다'); break;
         case 'user-info': await showUserInfo(); break;
         case 'user-close': $('#user-dlg').close(); break;
+        case 'dev-revoke': case 'dev-revoke-all': await deviceAction(b.dataset.act, b.dataset.id, b.dataset.name); break;
+        case 'rm-add': case 'rm-relogin': openRemoteAdd(b.dataset.key || ''); break;
+        case 'rm-go': await remoteGo(); break;
+        case 'rm-cancel': remoteStop(); $('#remote-dlg').close(); break;
+        case 'rm-rename': case 'rm-remove': case 'rm-up': await remoteAction(b.dataset.act, b.dataset.key); break;
         case 'macro-menu': case 'macro-edit': case 'macro-add': case 'macro-save': case 'macro-cancel': await macroAction(b.dataset.act); break;
         case 'prev-layout': prevLayout(); break;
         case 'close-win': await flush(); window.close(); break;
@@ -1686,9 +1976,10 @@
           break;
         }
         case 'nb-add': {
-          const name = prompt('새 노트북 이름');
+          const where = b.dataset.remote || '';
+          const name = prompt(hasRemote() ? `새 노트북 이름 (${placeLabel(where)})` : '새 노트북 이름');
           if (!name || !name.trim()) break;
-          const j = await post('nb_create', { name });
+          const j = await post('nb_create', { name, remote: where });
           if (!S.notebooks.some(n => n.id === j.notebook.id)) S.notebooks.push(j.notebook);
           await setView({ type: 'notebook', id: j.notebook.id });
           break;
@@ -1891,9 +2182,140 @@
     ].filter(r => r[1] !== '');
     const draw = usage => { box.innerHTML = rows(usage).map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join(''); };
     draw(null);
+    $('#dev-box').hidden = !(S.features && S.features.connect);
+    $('#rm-box').hidden = !(S.features && S.features.remote);
     dlg.showModal();
+    if (S.features && S.features.connect) loadDevices();
+    if (S.features && S.features.remote) loadRemotes();
     try { draw((await get('usage')).usage); }
     catch (e) { draw({ err: /알 수 없는 요청/.test(e.message) ? '서버의 public/api.php 를 새 파일로 올려 주세요' : e.message }); }
+  }
+
+  // ---------- 연결한 원격 서버 (로컬 모드: 다른 알지로 노트 서버를 붙여 씀) ----------
+  S.remotes = [];
+  const RM_ST = { ok: '● 연결됨', login: '⚠ 다시 로그인 필요', offline: '○ 연결 안 됨', old: '⚠ 서버 버전 낮음' };
+  function drawRemotes(status) {
+    const ul = $('#rm-list');
+    ul.innerHTML = S.remotes.length ? S.remotes.map((r, i) => {
+      const st = status ? status[r.key] : null;
+      const stHtml = st ? `<span class="rm-st ${st.state}" title="${esc(st.msg || '')}">${RM_ST[st.state] || ''}</span>` : '<span class="rm-st offline">확인 중…</span>';
+      return `<li><div class="dev-info"><b>☁ ${esc(r.label || r.url)}</b> ${stHtml}
+        <small>${esc(r.url)} · ${esc((r.user && r.user.name) || '')} · 연결 ${esc(fmtDate(r.added, true))}${st && st.msg && st.state !== 'ok' ? '<br>' + esc(st.msg) : ''}</small></div>
+        <div class="dev-btns">${i ? `<button type="button" class="btn small" data-act="rm-up" data-key="${esc(r.key)}" title="위로">▲</button>` : ''}
+        <button type="button" class="btn small" data-act="rm-rename" data-key="${esc(r.key)}">이름</button>
+        <button type="button" class="btn small" data-act="rm-relogin" data-key="${esc(r.key)}">다시 로그인</button>
+        <button type="button" class="btn small danger" data-act="rm-remove" data-key="${esc(r.key)}">끊기</button></div></li>`;
+    }).join('') : '<li class="muted">연결한 원격 서버가 없습니다.</li>';
+  }
+  async function loadRemotes() {
+    try {
+      const j = await get('remote_list');
+      S.remotes = j.remotes; S.rmDevice = j.device;
+      drawRemotes(null);
+      if (S.remotes.length) { const k = await get('remote_list', { check: 1 }); S.remotes = k.remotes; drawRemotes(k.status || {}); }
+    } catch (e) { $('#rm-list').innerHTML = `<li class="muted">${esc(e.message)}</li>`; }
+  }
+  async function remoteAction(act, key) {
+    const r = S.remotes.find(x => x.key === key);
+    if (!r) return;
+    if (act === 'rm-rename') {
+      const name = prompt('사이드바에 보일 이름', r.label || '');
+      if (name === null || !name.trim()) return;
+      S.remotes = (await post('remote_rename', { key, name: name.trim() })).remotes;
+      drawRemotes(null); loadRemotes(); loadState().catch(fail);
+    } else if (act === 'rm-up') {
+      const keys = S.remotes.map(x => x.key), i = keys.indexOf(key);
+      if (i > 0) { [keys[i - 1], keys[i]] = [keys[i], keys[i - 1]]; S.remotes = (await post('remote_order', { keys })).remotes; loadRemotes(); loadState().catch(fail); }
+    } else if (act === 'rm-remove') {
+      if (!confirm(`"${r.label}" 서버 연결을 끊을까요?\n서버의 노트는 그대로이고, 이 PC 에서만 안 보입니다.`)) return;
+      const j = await post('remote_remove', { key });
+      S.remotes = j.remotes; drawRemotes(null); loadRemotes(); loadState().catch(fail);
+      toast(j.revoked ? '연결을 끊었습니다' : '이 PC 에서는 끊었습니다. 서버에 닿지 않아, 서버의 "연결된 기기"에서도 끊어 주세요');
+    }
+  }
+
+  // 원격 추가 · 다시 로그인: 확인 코드 → 새 창에서 원격 로그인·허용 → 이 PC 가 서버에 직접 물어 토큰을 받음(기기 연결 방식)
+  let rmKey = '', rmWin = null, rmTimer = null, rmCid = '';
+  function remoteStop() { clearTimeout(rmTimer); rmTimer = null; rmCid = ''; }
+  function openRemoteAdd(key) {
+    remoteStop();
+    rmKey = key;
+    const r = S.remotes.find(x => x.key === key);
+    $('#remote-title').textContent = r ? `다시 로그인 — ${r.label}` : '원격 서버 추가';
+    $('#rm-url').value = r ? r.url : '';
+    $('#rm-url').disabled = !!r;
+    $('#rm-device').value = S.rmDevice || '';
+    $('#rm-err').hidden = true;
+    $('#rm-step1').hidden = false; $('#rm-step2').hidden = true;
+    $('#remote-dlg').showModal();
+    (r ? $('#rm-device') : $('#rm-url')).focus();
+  }
+  async function remoteGo() {
+    const url = $('#rm-url').value.trim(), device = $('#rm-device').value.trim();
+    const err = m => { $('#rm-err').textContent = m; $('#rm-err').hidden = false; };
+    if (!rmKey && !url) return err('서버 주소를 적으세요');
+    $('#rm-err').hidden = true;
+    // 팝업 차단을 피하려고 누른 순간 빈 창을 먼저 연다(주소는 요청이 만들어진 뒤에)
+    rmWin = window.open('about:blank', 'rgro-connect', 'width=520,height=760');
+    let j;
+    try { j = await post('remote_connect_start', { url, device, key: rmKey }); }
+    catch (e) { if (rmWin) rmWin.close(); return err(e.message); }
+    rmCid = j.cid;
+    $('#rm-server').textContent = j.server || url;
+    $('#rm-code').textContent = j.code;
+    $('#rm-link').href = j.url;
+    $('#rm-step1').hidden = true; $('#rm-step2').hidden = false;
+    if (rmWin && !rmWin.closed) { try { rmWin.location.href = j.url; } catch { rmWin = null; } }
+    const until = Date.now() + (j.expires_in || 300) * 1000, cid = j.cid;
+    const tick = async () => {
+      if (rmCid !== cid) return;
+      const left = Math.max(0, Math.round((until - Date.now()) / 1000));
+      $('#rm-wait').textContent = `허용을 기다리는 중… (남은 시간 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')})`;
+      let p;
+      try { p = await post('remote_connect_poll', { cid }); } catch (e) { p = { status: 'pending' }; }
+      if (rmCid !== cid) return;
+      if (p.status === 'pending' && left > 0) { rmTimer = setTimeout(tick, 2000); return; }
+      remoteStop();
+      if (rmWin && !rmWin.closed) { try { rmWin.close(); } catch {} }
+      if (p.status === 'approved') {
+        $('#remote-dlg').close();
+        toast(`"${(p.remote && p.remote.label) || '원격 서버'}" 를 연결했습니다`);
+        loadState().catch(fail);   // 사이드바에 그 서버의 노트북이 나타남
+        if (!$('#user-dlg').open) await showUserInfo(); else loadRemotes();
+      } else {
+        $('#rm-wait').textContent = p.status === 'denied' ? '서버에서 거절했습니다.' : '시간이 지났습니다. 닫고 다시 하세요.';
+      }
+    };
+    rmTimer = setTimeout(tick, 1500);
+  }
+
+  // ---------- 이 계정에 연결된 기기 (다른 PC 의 알지로 노트) ----------
+  function drawDevices(list, idleDays) {
+    const ul = $('#dev-list');
+    ul.innerHTML = list.length ? list.map(d => `<li><div class="dev-info"><b>${esc(d.name)}</b>
+        <small>연결 ${esc(fmtDate(d.created, true))} · 마지막 사용 ${esc(fmtDate(d.used, true))}${d.ip ? ' · ' + esc(d.ip) : ''}</small></div>
+        <button type="button" class="btn small" data-act="dev-revoke" data-id="${esc(d.id)}" data-name="${esc(d.name)}">끊기</button></li>`).join('')
+      : '<li class="muted">연결된 기기가 없습니다.</li>';
+    $('#dev-all').hidden = list.length < 2;
+    if (idleDays) $('#dev-note').textContent = `${idleDays}일 동안 안 쓰면 저절로 끊깁니다. 암호를 바꾸면 모두 끊깁니다.`;
+  }
+  async function loadDevices() {
+    $('#dev-list').innerHTML = '<li class="muted">불러오는 중…</li>';
+    try { const j = await get('devices'); drawDevices(j.devices, j.idleDays); }
+    catch (e) { $('#dev-list').innerHTML = `<li class="muted">${esc(e.message)}</li>`; }
+  }
+  async function deviceAction(act, id, name) {
+    if (act === 'dev-revoke') {
+      if (!confirm(`"${name}" 연결을 끊을까요?
+그 PC 에서는 이 계정의 노트가 더 이상 보이지 않습니다(노트는 그대로).`)) return;
+      drawDevices((await post('device_revoke', { device: id })).devices);
+      toast('연결을 끊었습니다');
+    } else {
+      if (!confirm('연결된 기기를 모두 끊을까요?')) return;
+      const j = await post('device_revoke_all', {});
+      drawDevices(j.devices);
+      toast(`${j.revoked}개 기기의 연결을 끊었습니다`);
+    }
   }
 
   // ---------- 오른쪽 클릭 메뉴 ----------
@@ -1955,9 +2377,13 @@
       { label: pinLabel(n), run: () => noteFields(id, { pinned: !n.pinned }) },
       { label: fixLabel(n), run: () => noteFields(id, { fixed: !n.fixed }) },
       '-',
-      { label: '📁 노트북 옮기기 ▸', run: () => openCtx(ctxXY[0], ctxXY[1], S.notebooks.map(nb => ({
-        label: (nb.id === n.notebook ? '✓ ' : '　 ') + esc(nb.name),
-        run: async () => { if (nb.id !== n.notebook) { await noteFields(id, { notebook: nb.id }); toast(`"${nb.name}" 노트북으로 옮겼습니다`); } },
+      { label: '📁 노트북 옮기기 ▸', run: () => openCtx(ctxXY[0], ctxXY[1], moveTargets(n).map(nb => ({
+        label: (nb.id === n.notebook ? '✓ ' : '　 ') + esc((hasRemote() ? placeLabel(rkOf(nb.id)) + ' · ' : '') + nb.name),
+        run: async () => {
+          if (nb.id === n.notebook) return;
+          if (rkOf(nb.id) !== rkOf(id)) return crossMove([id], nb.id);
+          await noteFields(id, { notebook: nb.id }); toast(`"${nb.name}" 노트북으로 옮겼습니다`);
+        },
       }))) },
       '-',
       // 아래는 편집 화면 ⋯ 메뉴와 같은 것: 그 노트를 연 뒤 실행
@@ -1991,6 +2417,7 @@
       { label: '＋ 이 노트북에 새 노트', run: async () => { await setView({ type: 'notebook', id: nb.dataset.id }); await newNote(); } },
       '-',
       { label: '✎ 이름 바꾸기 · 삭제', run: () => nbEdit(nb.dataset.id) },
+      ...secretMenu(nb.dataset.id),
     ]);
     const tg = t.closest('#tag-list [data-view="tag"], #notes .tg-i');
     if (tg) { const name = tg.dataset.id || tg.dataset.tag; return at([{ label: `# ${esc(name)} 태그로 거르기`, run: () => toggleTagFilter(name) }]); }
@@ -2290,12 +2717,33 @@
     }
   }
 
-  async function newNote() {
+  /** 새 노트를 만들 노트북: 노트북을 보고 있으면 그 노트북, 아니면 (원격을 붙였으면) 내 PC 첫 노트북 */
+  function newTarget() {
+    const v = S.view;
+    if (v.type === 'notebook' && S.notebooks.some(n => n.id === v.id && !n.ro)) return v.id;
+    if (!hasRemote()) return S.cur && !S.cur.trashed ? S.cur.notebook : S.notebooks[0].id;
+    return (S.notebooks.find(n => !rkOf(n.id)) || S.notebooks[0]).id;
+  }
+  /** 새 노트 버튼에 만들 곳을 보이고, 원격이 있으면 ▾(만들 곳 고르기)를 보임 */
+  function renderNewBtn() {
+    const w = $('#new-where'), pick = $('#new-pick');
+    if (!w || !pick) return;
+    const on = hasRemote();
+    w.hidden = !on; pick.hidden = !on;
+    if (on) { const t = newTarget(); w.textContent = `${placeLabel(rkOf(t))} · ${nbName(t)}`; }
+  }
+  const newPickItems = () => ['', ...S.rgroups.filter(g => g.state === 'ok').map(g => g.key)].flatMap((k, i) => [
+    i ? '-' : null,
+    ...S.notebooks.filter(nb => rkOf(nb.id) === k).map(nb => ({ label: esc(placeLabel(k) + ' · ' + nb.name), run: () => newNote(nb.id) })),
+  ]);
+
+  async function newNote(target) {
     await flush(); await cleanupEmpty();
     const v = S.view;
     if (v.type === 'trash') { S.view = { type: 'all' }; }
     resetList();   // 새 노트는 맨 위에 생긴다
-    const notebook = v.type === 'notebook' ? v.id : (S.cur ? S.cur.notebook : S.notebooks[0].id);
+    const notebook = typeof target === 'string' && target ? target : newTarget();
+    if (isSecretNb(notebook) && !(await unlockNb(notebook))) return;
     const j = await post('save', { title: '', body: '', notebook, tags: viewTags(v) });
     applyMeta(j.note);
     S.cur = null;

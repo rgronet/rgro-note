@@ -15,7 +15,7 @@ try {
         throw new RuntimeException('이 노트를 쓸 수 있는 계정이 아닙니다 (' . Auth::METHODS[$P] . ' ' . $who . ')');
     }
     login_user($P, $info['ids'], $info['name'], $info['picture'], $info['email']);
-    redirect('./');
+    redirect(take_after_login());   // 기기 연결 허용 화면 등에서 왔으면 그리로
 } catch (Throwable $e) {
     $_SESSION['login_err'] = $e->getMessage();
     redirect('./');

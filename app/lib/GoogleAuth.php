@@ -99,7 +99,7 @@ final class GoogleAuth
                 CURLOPT_SSL_VERIFYPEER => true,
                 CURLOPT_SSL_VERIFYHOST => 2,
                 CURLOPT_HTTPHEADER     => ['Content-Type: application/x-www-form-urlencoded'],
-            ]);
+            ] + curl_ca_opts());
             $res = curl_exec($ch);
             $err = curl_error($ch);
             if ($res === false) throw new RuntimeException('구글 토큰 서버 연결 실패: ' . $err);

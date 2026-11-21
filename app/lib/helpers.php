@@ -1,6 +1,9 @@
 <?php
 declare(strict_types=1);
 
+/** 프로그램 버전. 기기 연결 때 서로 확인한다(connect.php?a=hello) */
+const APP_VERSION = '1.2.0';
+
 function config(string $key, mixed $default = null): mixed
 {
     return $GLOBALS['APP_CONFIG'][$key] ?? $default;
@@ -56,6 +59,9 @@ function uid_for_email(string $email): ?string
  */
 function current_user(): ?array
 {
+    // 연결된 기기(다른 PC 의 알지로 노트)가 토큰으로 부른 경우. 세션은 쓰지 않는다.
+    $tok = bearer_token();
+    if ($tok !== '') return Connect::userFromToken($tok);
     $u = $_SESSION['user'] ?? null;
     if (!is_array($u) || empty($u['uid'])) return null;
     $method = (string)($u['method'] ?? 'google');          // 예전 세션은 구글
@@ -81,6 +87,54 @@ function login_user(string $method, string|array $ident, string $name, string $p
                          'name' => $name !== '' ? $name : (string)($acc['name'] ?? $uid),
                          'email' => $email, 'picture' => $picture, 'must_change' => $mustChange];
     $_SESSION['csrf'] = bin2hex(random_bytes(32));
+}
+
+/**
+ * 기기 연결 토큰 (Authorization: Bearer …). 호스팅에 따라 Authorization 머리글이 PHP 까지 안 오는 곳이 있어
+ * X-Rgronote-Token 머리글도 받는다. 없으면 ''
+ */
+function bearer_token(): string
+{
+    $h = (string)($_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '');
+    if (preg_match('/^Bearer\s+(\S+)$/i', $h, $m)) return $m[1];
+    return trim((string)($_SERVER['HTTP_X_RGRONOTE_TOKEN'] ?? ''));
+}
+
+/** 로그인 뒤 돌아갈 곳 기억 (기기 연결 허용 화면 등). 같은 사이트의 정해진 화면만 */
+function set_after_login(string $path): void
+{
+    if (preg_match('/^connect\.php\?code=[A-Z0-9-]{4,12}$/', $path)) $_SESSION['after_login'] = $path;
+}
+
+/** 로그인 뒤 갈 곳 (한 번 쓰면 지움). 없으면 첫 화면 */
+function take_after_login(): string
+{
+    $p = (string)($_SESSION['after_login'] ?? '');
+    unset($_SESSION['after_login']);
+    return $p !== '' ? $p : './';
+}
+
+/**
+ * 바깥 HTTPS 요청(curl)의 인증서 확인 옵션.
+ * 윈도우 PHP(로컬 모드)는 인증서 묶음(cacert.pem)이 없어 확인에 실패하므로, php.ini 에 curl.cainfo 가 없으면 윈도우 인증서 저장소를 쓴다.
+ */
+function curl_ca_opts(): array
+{
+    if (PHP_OS_FAMILY === 'Windows' && (string)ini_get('curl.cainfo') === '' && defined('CURLSSLOPT_NATIVE_CA')) {
+        return [CURLOPT_SSL_OPTIONS => CURLSSLOPT_NATIVE_CA];
+    }
+    return [];
+}
+
+/** 노트 폴더가 클라우드 동기화 폴더(OneDrive·구글 드라이브·Dropbox 등) 안이면 그 이름, 아니면 '' (로컬 모드 경고용) */
+function sync_folder_name(string $dir): string
+{
+    $p = strtolower(str_replace('\\', '/', (string)(realpath($dir) ?: $dir)));
+    foreach (['onedrive' => 'OneDrive', 'google drive' => '구글 드라이브', 'googledrive' => '구글 드라이브', '/내 드라이브' => '구글 드라이브',
+              'dropbox' => 'Dropbox', 'icloud' => 'iCloud', 'naver mybox' => '네이버 MYBOX', 'mybox' => '네이버 MYBOX'] as $k => $name) {
+        if (str_contains($p, $k)) return $name;
+    }
+    return '';
 }
 
 function csrf_token(): string

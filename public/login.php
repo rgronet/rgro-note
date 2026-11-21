@@ -40,7 +40,7 @@ try {
         if (!Auth::enabled('password')) login_fail('아이디·암호 로그인은 꺼져 있습니다');
         $r = Auth::checkPassword($id, (string)($_POST['password'] ?? ''));
         login_user('password', $id, '', '', '', $r['must_change']);
-        login_go($r['must_change'] ? 'password.php' : './');
+        login_go($r['must_change'] ? 'password.php' : take_after_login());   // 처음 암호면 바꾼 뒤에 돌아감
     }
     $p = (string)($_GET['p'] ?? '');
     if (!Auth::enabled($p)) login_fail('허용되지 않은 로그인 방식입니다');
