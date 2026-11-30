@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 /** 프로그램 버전. 기기 연결 때 서로 확인한다(connect.php?a=hello) */
-const APP_VERSION = '1.2.0';
+const APP_VERSION = '1.3.0';
 
 function config(string $key, mixed $default = null): mixed
 {
