@@ -25,8 +25,11 @@ $isPost = ($_SERVER['REQUEST_METHOD'] ?? 'GET') === 'POST';
 if ($isPost && !$byDevice && !check_csrf($_SERVER['HTTP_X_CSRF_TOKEN'] ?? null)) {
     json_error('보안 토큰이 맞지 않습니다. 페이지를 새로고침하세요.', 403);
 }
-// 연결된 기기에서는 하지 못하는 일: 통째로 복원, 기기 연결 관리
-if ($byDevice && in_array($action, ['restore_chunk', 'restore_finish', 'devices', 'device_revoke', 'device_revoke_all'], true)) {
+// 연결된 기기에서는 하지 못하는 일: 기기 연결 관리, 백업 설정·자동 백업 파일
+// 통째로 복원은 설정 device_restore(생략: 허용)가 false 면 막음 (붙여 쓰는 PC 의 "원격 서버 복원")
+$deviceDeny = ['devices', 'device_revoke', 'device_revoke_all', 'backup_settings', 'backup_settings_save', 'backup_auto', 'backup_file', 'backup_file_delete', 'backup_file_restore'];
+if (config('device_restore', true) === false) array_push($deviceDeny, 'restore_chunk', 'restore_finish');
+if ($byDevice && in_array($action, $deviceDeny, true)) {
     json_error('연결된 기기에서는 할 수 없습니다. 서버 화면에서 하세요.', 403);
 }
 
@@ -44,15 +47,17 @@ if ($isPost) {
 $POST_ONLY = ['save', 'trash', 'restore', 'purge', 'empty_trash', 'nb_create', 'nb_rename', 'nb_delete', 'upload',
               'restore_chunk', 'restore_finish', 'enex_finish', 'file_delete', 'note_view', 'macros', 'device_revoke', 'device_revoke_all',
               'remote_connect_start', 'remote_connect_poll', 'remote_rename', 'remote_remove', 'remote_order',
-              'secret_create', 'secret_unlock', 'secret_change', 'secret_remove', 'import_note', 'move_cross'];
-// 비밀 노트북·서버 사이 옮기기는 이 PC(로컬 모드)의 사람만
-if ((str_starts_with($action, 'secret_') || $action === 'move_cross') && (!Remote::enabled() || $byDevice)) json_error('로컬 모드에서만 쓸 수 있습니다', 403);
+              'secret_create', 'secret_unlock', 'secret_change', 'secret_remove', 'import_note', 'move_cross',
+              'backup_settings_save', 'backup_auto', 'backup_file_delete', 'backup_file_restore'];
+// 비밀 노트북은 이 PC(로컬 모드)의 사람만, 서버 사이 옮기기는 원격을 붙일 수 있는 곳의 사람만 (연결된 기기 토큰으로는 안 됨)
+if (str_starts_with($action, 'secret_') && (!local_mode() || $byDevice)) json_error('로컬 모드에서만 쓸 수 있습니다', 403);
+if ($action === 'move_cross' && (!Remote::enabled() || $byDevice)) json_error('이 설치에서는 다른 서버로 옮길 수 없습니다', 403);
 if (str_starts_with($action, 'secret_') && !Secret::available()) json_error('비밀 노트북을 쓰려면 PHP sodium 확장이 필요합니다(로컬 모드 배포의 php.ini 에 extension = sodium)', 400);
-// 원격 붙이기(로컬 모드)는 이 PC 의 사람만 (연결된 기기 토큰으로는 안 됨)
-if (str_starts_with($action, 'remote_') && (!Remote::enabled() || $byDevice)) json_error('이 설치에서는 원격 서버를 붙일 수 없습니다 (로컬 모드 전용)', 403);
+// 원격 붙이기는 이 화면에서 로그인한 사람만 (연결된 기기 토큰으로는 안 됨 — 서버를 거쳐 또 다른 서버로 이어지지 않게)
+if (str_starts_with($action, 'remote_') && (!Remote::enabled() || $byDevice)) json_error('이 설치에서는 원격 서버를 붙일 수 없습니다 (설정 remote_client)', 403);
 if (in_array($action, $POST_ONLY, true) && !$isPost) json_error('POST 로 요청하세요', 405);
 
-// 원격 서버를 붙여 쓰는 PC(로컬 모드): id·노트북에 원격 표시(r1~)가 있으면 그 원격으로 넘긴다 (app/lib/RemoteProxy.php)
+// 원격 서버를 붙여 쓰는 곳(로컬 모드 PC 또는 호스팅 서버): id·노트북에 원격 표시(r1~)가 있으면 그 원격으로 넘긴다 (app/lib/RemoteProxy.php)
 $remoteOn = Remote::enabled() && !$byDevice;
 if ($remoteOn) {
     $rk = RemoteProxy::routeKey($action, $in, $_GET);
@@ -99,13 +104,19 @@ try {
                 'macros'    => $store->macros(),
                 'version'   => APP_VERSION,
                 // 정보창의 "연결된 기기" 칸: 서버에서만 (로컬 모드 PC 는 바깥에서 연결할 수 없으므로 안 보임)
-                'features'  => ['connect' => Connect::enabled() && !$byDevice && !Remote::enabled(),
-                                'remote' => $remoteOn,     // 원격 서버 붙이기 (로컬 모드)
+                'features'  => ['connect' => Connect::enabled() && !$byDevice && !local_mode(),
+                                'remote' => $remoteOn,     // 원격 서버 붙이기 (로컬 모드 PC · 호스팅 서버)
                                 'secret' => Secret::enabled() && !$byDevice,   // 비밀 노트북 (로컬 모드 + sodium)
-                                'local'  => Remote::enabled() && !$byDevice],
+                                'local'  => local_mode() && !$byDevice],       // 이 노트가 PC 에 있음(🔒 내 PC). 아니면 🏠 이 서버
                 // 로컬 모드: 마지막 백업 시각(백업 알림), 노트 폴더가 클라우드 동기화 폴더 안인지(경고)
-                'lastBackup' => Remote::enabled() ? (int)@filemtime(DATA_DIR . '/users/' . $user['uid'] . '/.lastbackup') : null,
-                'syncFolder' => Remote::enabled() ? sync_folder_name(DATA_DIR) : '',
+                'lastBackup' => local_mode() ? (int)@filemtime(DATA_DIR . '/users/' . $user['uid'] . '/.lastbackup') : null,
+                // 백업 알림 조건 · 자동 백업 할 때 됐는지 (app/lib/BackupAuto.php). 연결된 기기에는 안 줌
+                'backup'     => $byDevice ? null : (function () use ($user, $store) {
+                    $cfg = BackupAuto::settings($user['uid']);
+                    return ['nag' => $cfg['nag'], 'auto' => ['on' => $cfg['auto']['on'], 'external' => $cfg['auto']['folder'] !== ''],
+                            'info' => BackupAuto::info($user['uid'], $store, $cfg)];
+                })(),
+                'syncFolder' => local_mode() ? sync_folder_name(DATA_DIR) : '',
             ];
             // 원격 서버를 붙였으면 그 노트북·노트를 합치고 묶음 정보(remotes)를 붙임 (서버마다 동시에, 안 되는 서버는 빼고)
             json_out($remoteOn ? RemoteProxy::mergeState($user['uid'], $out) : $out);
@@ -273,6 +284,49 @@ try {
             readfile($zipPath);
             @unlink($zipPath);
             exit;
+
+        // ---------- 백업 설정 · 서버 자동 백업 (app/lib/BackupAuto.php) ----------
+        case 'backup_settings':
+            $cfg = BackupAuto::settings($user['uid']);
+            json_out(['ok' => true, 'backup' => $cfg, 'info' => BackupAuto::info($user['uid'], $store, $cfg),
+                      'files' => BackupAuto::files($user['uid'], $cfg), 'local' => local_mode(), 'zip' => Backup::available()]);
+
+        case 'backup_settings_save':
+            $cfg = BackupAuto::saveSettings($user['uid'], is_array($in['backup'] ?? null) ? $in['backup'] : []);
+            json_out(['ok' => true, 'backup' => $cfg, 'info' => BackupAuto::info($user['uid'], $store, $cfg), 'files' => BackupAuto::files($user['uid'], $cfg)]);
+
+        case 'backup_auto':   // 자동 백업: 화면이 "할 때 됨" 을 받으면 부름. force = 지금 백업 버튼
+            @set_time_limit(300);
+            $cfg = BackupAuto::settings($user['uid']);
+            if (empty($in['force']) && !BackupAuto::info($user['uid'], $store, $cfg)['autoDue']) json_out(['ok' => true, 'skipped' => true]);
+            $r = BackupAuto::run($user['uid']);
+            json_out(['ok' => true, 'made' => $r, 'files' => BackupAuto::files($user['uid']), 'info' => BackupAuto::info($user['uid'], $store)]);
+
+        case 'backup_file':   // 자동 백업 zip 내려받기
+            $name = (string)($_GET['name'] ?? '');
+            $p = BackupAuto::path($user['uid'], $name);
+            header('Content-Type: application/zip');
+            header('Content-Length: ' . filesize($p));
+            header('Content-Disposition: attachment; filename="' . $name . '"');
+            header('Cache-Control: no-store');
+            readfile($p);
+            exit;
+
+        case 'backup_file_delete':
+            @unlink(BackupAuto::path($user['uid'], (string)($in['name'] ?? '')));
+            json_out(['ok' => true, 'files' => BackupAuto::files($user['uid'])]);
+
+        case 'backup_file_restore':   // 자동 백업 zip 으로 통째로 복원 (지금 데이터는 .before-restore 로 보관)
+            @set_time_limit(600);
+            $src = BackupAuto::path($user['uid'], (string)($in['name'] ?? ''));
+            $part = Backup::tmpDir() . '/restore-' . $user['uid'] . '-auto-' . bin2hex(random_bytes(6)) . '.part';
+            if (!@copy($src, $part)) json_error('백업 파일을 읽을 수 없습니다', 500);
+            try { $r = Backup::restore($user['uid'], $part); } finally { @unlink($part); }
+            (new Store($user['uid']))->reconcile();
+            json_out(['ok' => true] + $r);
+
+        case 'remote_backup':   // 붙인 원격 서버의 백업 zip 을 그 서버에서 받아 그대로 내려줌
+            RemoteProxy::streamBackup($user['uid'], (string)($_GET['remote'] ?? ''));
 
         case 'restore_chunk':   // 복원 zip 을 나눠서 받기 (호스팅 업로드 크기 제한 회피)
             $up = (string)($_POST['upload'] ?? '');

@@ -2,7 +2,7 @@
 declare(strict_types=1);
 
 /**
- * 원격 서버 붙이기 (PC 쪽, 로컬 모드). 이 PC 의 알지로 노트가 다른 알지로 노트 서버에 "기기"로 연결해서 그 노트를 같이 쓴다.
+ * 원격 서버 붙이기 (PC 쪽, 로컬 모드). 이 PC 의 알지로노트가 다른 알지로노트 서버에 "기기"로 연결해서 그 노트를 같이 쓴다.
  * 서버 쪽은 Connect.php · public/connect.php. 설계: docs/설계_원격연결.md
  *
  * 저장 (data 폴더, 웹 루트 밖)
@@ -15,11 +15,10 @@ final class Remote
     public const MIN_VERSION = '1.2.0';    // 붙일 수 있는 원격 서버의 최소 버전
     public const TIMEOUT = 8;
 
-    /** 원격 붙이기를 쓸 수 있는지: 설정 remote_client, 없으면 로컬 모드(PHP 내장 서버)일 때만 */
+    /** 원격 붙이기를 쓸 수 있는지: 설정 remote_client (생략: 씀 — 로컬 모드 PC 도, 호스팅 서버도) */
     public static function enabled(): bool
     {
-        $v = config('remote_client', null);
-        return $v === null ? PHP_SAPI === 'cli-server' : (bool)$v;
+        return (bool)config('remote_client', true);
     }
 
     private static function file(string $uid, string $kind = ''): string
@@ -61,6 +60,10 @@ final class Remote
     /** 이 PC 의 기본 기기 이름 */
     public static function deviceName(): string
     {
+        if (!local_mode()) {   // 호스팅 서버: 이 서버의 도메인
+            $h = preg_replace('/:\d+$/', '', strtolower((string)($_SERVER['HTTP_HOST'] ?? '')));
+            return $h !== '' && preg_match('/^[a-z0-9.-]+$/', $h) ? $h : '알지로노트 서버';
+        }
         $h = (string)(getenv('COMPUTERNAME') ?: gethostname() ?: '');
         return $h !== '' ? $h : '내 PC';
     }
@@ -81,14 +84,33 @@ final class Remote
         $scheme = strtolower((string)$p['scheme']);
         $host = strtolower((string)$p['host']);
         $local = in_array($host, ['localhost', '127.0.0.1', '[::1]', '::1'], true);
-        if ($scheme !== 'https' && !($scheme === 'http' && ($local || config('remote_allow_http') === true))) {
+        if ($scheme !== 'https' && !($scheme === 'http' && (($local && local_mode()) || config('remote_allow_http') === true))) {
             throw new RuntimeException('원격 서버는 https:// 주소만 연결할 수 있습니다');
         }
+        // 호스팅 서버에서는 서버 안쪽(사설망·localhost)으로 요청을 보내지 못하게 (설정 remote_allow_private 로 풀 수 있음)
+        if (!local_mode() && config('remote_allow_private') !== true) self::checkPublicHost($host);
         $path = (string)($p['path'] ?? '/');
         if (preg_match('~\.php$~i', $path)) $path = dirname($path);   // …/index.php 를 적었으면 폴더로
         $path = '/' . trim(str_replace('\\', '/', $path), '/');
         $path = rtrim($path, '/') . '/';
         return $scheme . '://' . $host . (isset($p['port']) ? ':' . (int)$p['port'] : '') . $path;
+    }
+
+    /** 공인 주소로만: 사설·예약 주소(127.x, 10.x, 192.168.x, 169.254.x, ::1 …)로 풀리는 이름은 거절 */
+    private static function checkPublicHost(string $host): void
+    {
+        $h = trim($host, '[]');
+        $ips = filter_var($h, FILTER_VALIDATE_IP) ? [$h] : [];
+        if (!$ips) {
+            $ips = gethostbynamel($h) ?: [];
+            foreach (@dns_get_record($h, DNS_AAAA) ?: [] as $r) if (!empty($r['ipv6'])) $ips[] = $r['ipv6'];
+        }
+        if (!$ips) throw new RuntimeException('서버 주소를 찾을 수 없습니다: ' . $host);
+        foreach ($ips as $ip) {
+            if (!filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+                throw new RuntimeException('이 서버 안쪽(사설망) 주소로는 연결할 수 없습니다');
+            }
+        }
     }
 
     // ---------- 요청 ----------
@@ -116,7 +138,7 @@ final class Remote
             return ['status' => 0, 'data' => null, 'error' => '서버에 연결할 수 없습니다' . $why . ($cerr !== '' ? ': ' . $cerr : '')];
         }
         $d = json_decode($body, true);
-        if (!is_array($d)) return ['status' => $status, 'data' => null, 'error' => '알지로 노트 서버가 아니거나 응답이 이상합니다 (' . $status . ')'];
+        if (!is_array($d)) return ['status' => $status, 'data' => null, 'error' => '알지로노트 서버가 아니거나 응답이 이상합니다 (' . $status . ')'];
         return ['status' => $status, 'data' => $d, 'error' => ($d['ok'] ?? false) ? '' : (string)($d['error'] ?? '오류 ' . $status)];
     }
 
@@ -140,16 +162,16 @@ final class Remote
 
     // ---------- 연결하기 ----------
 
-    /** 알지로 노트 서버인지·버전·연결을 받는지 확인 → hello 응답 */
+    /** 알지로노트 서버인지·버전·연결을 받는지 확인 → hello 응답 */
     public static function hello(string $url): array
     {
         $r = self::http($url . 'connect.php?a=hello', null, null, 6);
         $d = $r['data'];
         if (!$d) {
-            if ($r['status'] === 404) throw new RuntimeException('알지로 노트 서버가 아니거나, 기기 연결을 모르는 옛 버전입니다(서버를 ' . self::MIN_VERSION . ' 이상으로 올려 주세요)');
+            if ($r['status'] === 404) throw new RuntimeException('알지로노트 서버가 아니거나, 기기 연결을 모르는 옛 버전입니다(서버를 ' . self::MIN_VERSION . ' 이상으로 올려 주세요)');
             throw new RuntimeException($r['error']);
         }
-        if (($d['app'] ?? '') !== 'rgro-note') throw new RuntimeException('알지로 노트 서버가 아닙니다');
+        if (($d['app'] ?? '') !== 'rgro-note') throw new RuntimeException('알지로노트 서버가 아닙니다');
         if (version_compare((string)($d['version'] ?? '0'), self::MIN_VERSION, '<')) {
             throw new RuntimeException('원격 서버가 옛 버전(' . ($d['version'] ?? '?') . ')입니다. ' . self::MIN_VERSION . ' 이상으로 올려 주세요');
         }

@@ -1,7 +1,7 @@
 <?php
 declare(strict_types=1);
 /**
- * 기기 연결 — 다른 PC 의 알지로 노트(로컬 모드)가 이 서버의 노트를 붙여 쓰게 허용한다. (app/lib/Connect.php, docs/설계_원격연결.md)
+ * 기기 연결 — 다른 PC 의 알지로노트(로컬 모드)가 이 서버의 노트를 붙여 쓰게 허용한다. (app/lib/Connect.php, docs/설계_원격연결.md)
  *
  * 서버끼리 (세션 없음, JSON)
  *   GET  connect.php?a=hello              → {app, version, connect, name}
@@ -43,7 +43,7 @@ if ($A !== '') {
     try {
         if ($A === 'hello') {
             json_out(['ok' => true, 'app' => 'rgro-note', 'version' => APP_VERSION, 'connect' => Connect::enabled() ? 1 : 0,
-                      'name' => (string)config('app_name', '알지로 노트')]);
+                      'name' => (string)config('app_name', '알지로노트')]);
         }
         if (!Connect::enabled()) json_error('이 서버는 기기 연결을 받지 않습니다', 403, ['code' => 'disabled']);
         if (!$isPost) json_error('POST 로 요청하세요', 405);
@@ -62,12 +62,12 @@ if ($A !== '') {
                 $acc = Auth::accounts()[$r['uid']] ?? [];
                 json_out(['ok' => true, 'status' => 'approved', 'token' => $r['token'],
                           'user' => ['uid' => $r['uid'], 'name' => (string)($acc['name'] ?? $r['uid'])],
-                          'server' => ['name' => (string)config('app_name', '알지로 노트'), 'version' => APP_VERSION]]);
+                          'server' => ['name' => (string)config('app_name', '알지로노트'), 'version' => APP_VERSION]]);
             case 'me':   // 토큰이 아직 살아 있는지 (PC 가 연결 상태를 볼 때)
                 $u = current_user();
                 if (!$u || ($u['method'] ?? '') !== 'device') json_error('연결이 끊겼습니다. 다시 로그인하세요.', 401, ['code' => 'token_invalid']);
                 json_out(['ok' => true, 'user' => ['uid' => $u['uid'], 'name' => $u['name']], 'device' => $u['device'],
-                          'server' => ['name' => (string)config('app_name', '알지로 노트'), 'version' => APP_VERSION]]);
+                          'server' => ['name' => (string)config('app_name', '알지로노트'), 'version' => APP_VERSION]]);
             case 'revoke':
                 $u = current_user();
                 if (!$u || ($u['method'] ?? '') !== 'device') json_error('연결 토큰이 없습니다', 401, ['code' => 'token_invalid']);
@@ -83,7 +83,7 @@ if ($A !== '') {
 // ---------- 허용 화면 (사람) ----------
 security_headers();
 header('Cache-Control: no-store');
-$app = (string)config('app_name', '알지로 노트');
+$app = (string)config('app_name', '알지로노트');
 $code = Connect::normCode((string)($_POST['code'] ?? $_GET['code'] ?? ''));
 $msg = ''; $state = 'ask'; $req = null;
 
@@ -129,15 +129,15 @@ $css = 'assets/app.css?v=' . @filemtime(__DIR__ . '/assets/app.css');
 <?php if ($state === 'off'): ?>
   <p>이 서버는 기기 연결을 받지 않도록 설정되어 있습니다.</p>
 <?php elseif ($state === 'none'): ?>
-  <p>연결 요청이 없거나 시간(5분)이 지났습니다.<br>알지로 노트에서 <b>원격 추가</b>를 다시 시작하세요.</p>
+  <p>연결 요청이 없거나 시간(5분)이 지났습니다.<br>알지로노트에서 <b>원격 추가</b>를 다시 시작하세요.</p>
 <?php elseif ($state === 'denied'): ?>
   <p>연결을 거절했습니다. 이 창을 닫으세요.</p>
 <?php elseif ($state === 'done'): ?>
-  <p><b>연결했습니다.</b><br>이 창을 닫고 알지로 노트로 돌아가세요.<br><span class="muted">잠시 뒤 노트 목록에 이 서버의 노트북이 나타납니다.</span></p>
+  <p><b>연결했습니다.</b><br>이 창을 닫고 알지로노트로 돌아가세요.<br><span class="muted">잠시 뒤 노트 목록에 이 서버의 노트북이 나타납니다.</span></p>
 <?php else: ?>
-  <p><b><?= e((string)$req['device']) ?></b> 의 알지로 노트가<br><b><?= e((string)($user['name'] ?? '')) ?></b> 님의 노트에 연결하려 합니다.</p>
+  <p><b><?= e((string)$req['device']) ?></b> 의 알지로노트가<br><b><?= e((string)($user['name'] ?? '')) ?></b> 님의 노트에 연결하려 합니다.</p>
   <div class="connect-code"><?= e($code) ?></div>
-  <p class="muted">알지로 노트 화면에 보이는 확인 코드와 <b>같을 때만</b> 허용하세요.</p>
+  <p class="muted">알지로노트 화면에 보이는 확인 코드와 <b>같을 때만</b> 허용하세요.</p>
 <?php if (!$sameIp): ?>
   <p class="login-err">이 요청은 지금 이 브라우저와 다른 곳(<?= e((string)$req['ip']) ?>)에서 시작되었습니다.<br>직접 시작한 연결이 아니면 <b>거절</b>하세요.</p>
 <?php endif; ?>

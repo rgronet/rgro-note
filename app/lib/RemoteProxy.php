@@ -169,6 +169,7 @@ final class RemoteProxy
             case 'nb_rename': case 'nb_delete':
                 return self::split((string)($in['nb'] ?? ''))[0];
             case 'nb_create':
+            case 'restore_chunk': case 'restore_finish':   // 원격 서버를 그 서버의 백업 zip 으로 복원
                 $k = (string)($in['remote'] ?? '');
                 return preg_match('/^r\d{1,3}$/', $k) ? $k : '';
         }
@@ -191,7 +192,21 @@ final class RemoteProxy
         unset($in['remote']);
 
         $url = $r['url'] . 'api.php?' . http_build_query(['a' => $action] + $q);
-        if ($action === 'upload') {
+        if ($action === 'restore_chunk') {
+            $f = $_FILES['chunk'] ?? null;
+            if (!is_array($f) || ($f['error'] ?? 1) !== UPLOAD_ERR_OK) json_error('조각 업로드 실패 (서버 post_max_size 확인)');
+            $ch = curl_init();
+            $o = Remote::curlOpts($url, null, (string)$r['token'], 300);
+            $o[CURLOPT_POST] = true;
+            $o[CURLOPT_POSTFIELDS] = ['upload' => (string)($in['upload'] ?? ''), 'offset' => (string)($in['offset'] ?? ''), 'kind' => 'restore',
+                                      'chunk' => new CURLFile((string)$f['tmp_name'], 'application/octet-stream', 'chunk')];
+            curl_setopt_array($ch, $o);
+            $res = Remote::result(curl_exec($ch), (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE), curl_error($ch));
+        } elseif ($action === 'restore_finish') {
+            @set_time_limit(700);
+            $res = Remote::http($url, $in, (string)$r['token'], 600);
+            if (($res['data']['ok'] ?? false) === true) self::dropCache($uid, $key);
+        } elseif ($action === 'upload') {
             $f = $_FILES['file'] ?? null;
             if (!is_array($f) || ($f['error'] ?? 1) !== UPLOAD_ERR_OK) json_error('파일이 너무 크거나 전송되지 않았습니다');
             $ch = curl_init();
@@ -398,6 +413,43 @@ final class RemoteProxy
             throw new RuntimeException('서버에 만들지 못했습니다: ' . ($res['error'] ?: '서버가 옮기기를 모르는 옛 버전일 수 있습니다'));
         }
         return (array)$res['data']['note'];
+    }
+
+    // ---------- 원격 서버 백업 zip 받기 중계 ----------
+
+    /** api.php?a=remote_backup&remote=r1 → 그 서버의 api.php?a=backup 을 받아 그대로 흘려준다 */
+    public static function streamBackup(string $uid, string $key): never
+    {
+        $r = preg_match('/^r\d{1,3}$/', $key) ? Remote::get($uid, $key) : null;
+        if (!$r) json_error('연결되지 않은 원격 서버입니다', 404);
+        @set_time_limit(0);
+        $ch = curl_init();
+        $o = Remote::curlOpts($r['url'] . 'api.php?a=backup', null, (string)$r['token'], 1800);
+        unset($o[CURLOPT_RETURNTRANSFER]);
+        $o[CURLOPT_ENCODING] = 'identity';
+        $status = 0;
+        $o[CURLOPT_HEADERFUNCTION] = function ($ch, $line) use (&$status) {
+            if (preg_match('/^HTTP\/\S+\s+(\d+)/', $line, $m)) $status = (int)$m[1];
+            elseif ($status === 200 && ($p = strpos($line, ':')) !== false && in_array(strtolower(trim(substr($line, 0, $p))), ['content-type', 'content-length'], true)) header(trim($line), true);
+            return strlen($line);
+        };
+        $name = 'note-backup-' . preg_replace('/[^\w.-]+/u', '_', (string)($r['label'] ?: $key)) . '-' . date('Ymd-Hi') . '.zip';
+        $o[CURLOPT_WRITEFUNCTION] = function ($ch, $data) use (&$status, $name) {
+            if ($status !== 200) return strlen($data);   // 오류 응답은 버리고 아래에서 알림
+            if (!headers_sent()) {
+                header('Content-Disposition: attachment; filename="' . rawurlencode($name) . '"; filename*=UTF-8\'\'' . rawurlencode($name));
+                header('Cache-Control: no-store');
+            }
+            echo $data;
+            return strlen($data);
+        };
+        curl_setopt_array($ch, $o);
+        $ok = curl_exec($ch);
+        if (!headers_sent()) {
+            if ($ok === false) json_error('원격 서버에 연결할 수 없습니다: ' . curl_error($ch), 502);
+            json_error('원격 서버에서 백업을 받지 못했습니다 (응답 ' . $status . ')', 502);
+        }
+        exit;
     }
 
     // ---------- 첨부 내려받기 중계 (file.php) ----------

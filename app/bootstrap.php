@@ -20,6 +20,7 @@ require APP_DIR . '/lib/Store.php';
 require APP_DIR . '/lib/GoogleAuth.php';
 require APP_DIR . '/lib/Auth.php';
 require APP_DIR . '/lib/Backup.php';
+require APP_DIR . '/lib/BackupAuto.php';
 require APP_DIR . '/lib/Connect.php';
 require APP_DIR . '/lib/Remote.php';
 require APP_DIR . '/lib/RemoteProxy.php';

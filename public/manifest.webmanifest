@@ -1,8 +1,8 @@
 {
   "id": "./",
-  "name": "알지로 노트 (Rgro note)",
-  "short_name": "알지로 노트",
-  "description": "알지로 노트 - Rgro note",
+  "name": "알지로노트 (Rgro note)",
+  "short_name": "알지로노트",
+  "description": "알지로노트 - Rgro note",
   "lang": "ko",
   "start_url": "./?app=1",
   "scope": "./",

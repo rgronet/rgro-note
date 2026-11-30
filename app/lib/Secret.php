@@ -29,7 +29,7 @@ final class Secret
     /** 비밀 노트북을 쓸 수 있는지: 로컬 모드 + PHP sodium 확장 */
     public static function enabled(): bool
     {
-        return Remote::enabled() && self::available();
+        return local_mode() && self::available();
     }
 
     private static function b64(string $s): string { return base64_encode($s); }

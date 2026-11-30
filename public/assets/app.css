@@ -127,6 +127,12 @@ a { color: var(--accent); }
 
 #ed-nb { border: 1px solid var(--line); background: var(--bg); color: var(--text); border-radius: var(--radius); padding: 4px 6px; flex: 1; min-width: 0; max-width: 260px; }
 #save-state { color: var(--muted); font-size: 12px; margin-right: 4px; white-space: nowrap; }
+#btn-save { margin-right: 4px; white-space: nowrap; flex: none; }
+#btn-save:disabled { opacity: .45; cursor: default; }
+/* 빈 노트에 코드 블록만 있을 때 "내용을 입력하세요" 안내가 코드 칸 안에 들어가 글자가 안 써지던 문제 */
+.toastui-editor-ww-code-block .placeholder { display: none !important; }
+#unsaved-dlg { max-width: 380px; }
+#unsaved-dlg .dlg-foot { display: flex; justify-content: flex-end; gap: 6px; margin-top: 12px; }
 #btn-pin.on { color: #d4a017; }
 .empty { color: var(--muted); text-align: center; padding: 80px 20px; }
 #ed-body { flex: 1; display: flex; flex-direction: column; overflow-y: auto; overflow-x: hidden; padding: 12px 12px 8px; }   /* 좌우 여백은 좁게 */
@@ -736,3 +742,37 @@ body.resizing iframe { pointer-events: none; }
 .nag { position: fixed; left: 50%; bottom: 16px; transform: translateX(-50%); z-index: 50; display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
        max-width: calc(100% - 32px); padding: 10px 14px; border-radius: 10px; background: var(--bg); border: 1px solid var(--line); box-shadow: 0 4px 18px rgba(0,0,0,.18); font-size: 14px; }
 #q-scope { max-width: 120px; }
+
+/* 📱 이 기기(브라우저 저장소) 묶음 */
+.nb-grp.dev { cursor: default; }
+.devst-msg { font-size: 13px; color: var(--muted, #777); line-height: 1.5; margin: 4px 0 8px; }
+
+/* 여러 노트 태그 바꾸기 */
+#tagbulk-list { max-height: 45vh; overflow: auto; margin: 6px 0 10px; }
+.tb-row { display: flex; align-items: center; gap: 6px; padding: 3px 0; cursor: pointer; }
+.tb-help { font-size: 13px; margin: 2px 0 6px; }
+#tagbulk-add { width: 100%; box-sizing: border-box; padding: 6px 8px; }
+
+/* ⚙ 설정 창 */
+#backup-dlg { width: min(720px, calc(100vw - 24px)); }
+.set-tabs { display: flex; flex-wrap: wrap; gap: 4px; border-bottom: 1px solid var(--line, #ddd); margin: 4px 0 12px; }
+.set-tabs button { border: 0; background: none; padding: 8px 12px; cursor: pointer; font: inherit; color: var(--muted, #777); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+.set-tabs button.on { color: inherit; font-weight: 600; border-bottom-color: var(--accent, #2563eb); }
+.set-pane section + section { margin-top: 18px; }
+.set-row { display: block; margin: 6px 0; }
+.set-conds { display: grid; gap: 6px; margin: 6px 0 4px 22px; }
+.set-conds input[type=number] { width: 72px; }
+.set-conds input[type=text] { width: 100%; box-sizing: border-box; }
+.set-save { margin-top: 16px; }
+.ab-files { max-height: 240px; overflow: auto; }
+.restore-to { display: block; margin: 6px 0; }
+
+.set-desc { margin: 2px 0 6px; line-height: 1.5; }
+.set-sub { margin: 10px 0 2px; font-size: 14px; }
+.set-conds { margin-left: 8px; }
+
+/* 설정 창: 위쪽에 고정(탭을 바꿔 높이가 달라져도 움직이지 않게) */
+#backup-dlg { margin: 6vh auto auto; max-height: 88vh; }
+.set-note { line-height: 1.7; margin: 10px 0; }
+.ab-box { margin-top: 8px; }
+.ab-box > summary { cursor: pointer; padding: 6px 0; font-weight: 600; }

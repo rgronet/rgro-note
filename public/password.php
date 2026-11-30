@@ -27,7 +27,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $err = $e->getMessage();
     }
 }
-$app = (string)config('app_name', '알지로 노트');
+$app = (string)config('app_name', '알지로노트');
 ?><!doctype html>
 <html lang="ko"<?= ($_COOKIE['note_desktop'] ?? '') === '1' ? ' data-desktop="1"' : '' ?>><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">

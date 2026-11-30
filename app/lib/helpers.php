@@ -16,6 +16,13 @@ function is_https(): bool
     return strtolower((string)($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '')) === 'https';
 }
 
+/** 로컬 모드(이 PC 에서 PHP 내장 서버로 도는 알지로노트)인지. 호스팅 서버는 false (시험용 설정 local_mode 로 바꿀 수 있음) */
+function local_mode(): bool
+{
+    $v = config('local_mode', null);
+    return $v === null ? PHP_SAPI === 'cli-server' : (bool)$v;
+}
+
 function is_local_request(): bool
 {
     return in_array($_SERVER['REMOTE_ADDR'] ?? '', ['127.0.0.1', '::1'], true);
@@ -59,7 +66,7 @@ function uid_for_email(string $email): ?string
  */
 function current_user(): ?array
 {
-    // 연결된 기기(다른 PC 의 알지로 노트)가 토큰으로 부른 경우. 세션은 쓰지 않는다.
+    // 연결된 기기(다른 PC 의 알지로노트)가 토큰으로 부른 경우. 세션은 쓰지 않는다.
     $tok = bearer_token();
     if ($tok !== '') return Connect::userFromToken($tok);
     $u = $_SESSION['user'] ?? null;

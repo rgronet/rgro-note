@@ -233,8 +233,8 @@ window.NoteEditor = (() => {
   }
 
   function codeBlockExit(e) {
-    if (srcOn || !ed || !ed.isWysiwygMode() || e.isComposing || e.ctrlKey || e.altKey || e.metaKey) return;
-    if (!(e.key === 'Enter' && !e.shiftKey) && e.key !== 'ArrowDown') return;
+    if (srcOn || !ed || !ed.isWysiwygMode() || e.isComposing || e.ctrlKey || e.altKey || e.metaKey || e.shiftKey) return;
+    if (e.key !== 'ArrowDown') return;
     const v = pmView();
     if (!v || !v.hasFocus()) return;
     const sel = v.state.selection;
@@ -244,11 +244,10 @@ window.NoteEditor = (() => {
     if ($f.parentOffset !== node.content.size) return;   // 코드 맨 끝에서만
     const after = $f.after();
     const isLast = after >= v.state.doc.content.size;
-    if (e.key === 'ArrowDown' && !isLast) return;          // 아래에 글이 있으면 원래 ↓ 로 내려감
-    if (e.key === 'Enter' && !node.textContent.endsWith('\n')) return;   // 빈 줄에서 한 번 더 Enter 일 때만
+    if (!isLast) return;          // 아래에 글이 있으면 원래 ↓ 로 내려감
     e.preventDefault(); e.stopPropagation();
-    let tr = v.state.tr, pos = after;
-    if (e.key === 'Enter') { tr = tr.delete($f.pos - 1, $f.pos); pos = after - 1; }   // 마지막 빈 줄은 지움
+    let tr = v.state.tr;
+    const pos = after;
     tr = tr.insert(pos, v.state.schema.nodes.paragraph.create());
     tr = tr.setSelection(sel.constructor.near(tr.doc.resolve(pos + 1)));
     v.dispatch(tr.scrollIntoView());
@@ -270,6 +269,53 @@ window.NoteEditor = (() => {
     src.setSelectionRange(start, end);
     const pre = prev.trim() !== '' ? '\n' : '';   // 바로 위가 글자면 빈 줄
     insertSource(pre + '---\n');
+  }
+
+  /**
+   * 소스 칸 Tab: 여러 줄을 골랐으면 고른 줄마다 앞에 탭(Shift+Tab 은 탭 하나 또는 공백 4칸까지 빼기),
+   * 한 자리면 탭 글자를 넣는다. 되돌리기(Ctrl+Z)가 되게 insertText 로 바꾼다.
+   */
+  function tabInSource(ev) {
+    if (ev.key !== 'Tab' || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+    const v = src.value, s = src.selectionStart, e = src.selectionEnd;
+    const multi = v.slice(s, e).includes('\n');
+    if (!multi && !ev.shiftKey) { ev.preventDefault(); insertSource('\t'); return; }
+    ev.preventDefault();
+    const start = v.lastIndexOf('\n', s - 1) + 1;
+    // 고른 끝이 줄 맨 앞이면 그 줄은 빼고 (줄 전체를 끌어 고르면 다음 줄 맨 앞에서 끝남)
+    const endPos = multi && e > s && v[e - 1] === '\n' ? e - 1 : e;
+    let end = v.indexOf('\n', endPos); if (end < 0) end = v.length;
+    const lines = v.slice(start, end).split('\n');
+    const out = lines.map(l => ev.shiftKey ? l.replace(/^(\t| {1,4})/, '') : (l === '' && lines.length > 1 ? l : '\t' + l));
+    const text = out.join('\n');
+    if (text === v.slice(start, end)) return;
+    src.setSelectionRange(start, end);
+    insertSource(text);
+    if (multi) src.setSelectionRange(start, start + text.length);   // 계속 Tab 을 누를 수 있게 그 줄들을 고른 채로
+    else { const d = text.length - (end - start); const p = Math.max(start, s + d); src.setSelectionRange(p, p); }
+  }
+
+  /**
+   * 위지윅 Tab: 여러 문단을 골랐을 때 Toast 는 고른 글을 공백으로 바꿔 버린다(글이 지워짐).
+   * 위지윅(Markdown)은 문단 앞 공백을 저장하지 않아 들여쓰기가 남지도 않으므로, 막고 소스 탭을 알려 준다.
+   * 목록·표·코드 블록 안은 Toast 처리(들여쓰기·칸 이동) 그대로.
+   */
+  function tabInWysiwyg(ev) {
+    if (ev.key !== 'Tab' || ev.isComposing || ev.ctrlKey || ev.altKey || ev.metaKey) return;
+    if (srcOn || !ed || !ed.isWysiwygMode()) return;
+    const v = pmView();
+    if (!v || !v.dom.contains(ev.target)) return;
+    const sel = v.state.selection;
+    if (sel.empty) return;
+    let blocks = 0, skip = false;
+    v.state.doc.nodesBetween(sel.from, sel.to, node => {
+      if (/list|table|code/i.test(node.type.name)) { skip = true; return false; }
+      if (node.isTextblock) { blocks++; return false; }
+      return true;
+    });
+    if (skip || blocks < 2) return;   // 한 문단 안 고르기 → Toast 그대로
+    ev.preventDefault(); ev.stopPropagation();
+    if (opts.notify) opts.notify('여러 줄 들여쓰기는 "소스" 탭에서 됩니다 (위지윅은 줄 앞 공백을 저장하지 않음)');
   }
 
   // ---------- "소스" 탭: 본문 txt 그대로 보고 고치기 (제목은 위 제목 칸) ----------
@@ -407,20 +453,31 @@ window.NoteEditor = (() => {
         e.stopPropagation(); e.preventDefault();
         const tabs = [...sw.querySelectorAll('.tab-item')];
         const want = t.textContent.trim() === '마크다운' ? 'markdown' : 'wysiwyg';
-        if (srcOn) leaveSource(true);
-        if (ed.isWysiwygMode() !== (want === 'wysiwyg')) keepScroll(() => ed.changeMode(want, true));
+        if (srcOn && !leaveSource(true)) return;   // 위지윅으로 못 여는 본문 → 소스 그대로
+        if (ed.isWysiwygMode() !== (want === 'wysiwyg')) { keepScroll(() => ed.changeMode(want, true)); freshHistory(); }
         else tabs.forEach(x => x.classList.toggle('active', x === t));
         dropFocus(null);
         setTimeout(modeChanged, 0);
         return;
       }
-      if (srcOn) leaveSource(true);
+      if (srcOn && !leaveSource(true)) { e.stopPropagation(); e.preventDefault(); return; }   // 못 열면 Toast 가 탭을 안 바꾸게
       setTimeout(modeChanged, 0);   // Toast 가 탭을 바꾼 뒤
     }, true);
     src.addEventListener('keydown', hrInSource);
-    // 위지윅 코드 블록에서 빠져나오기: 코드 끝에서 Enter 두 번(빈 줄에서 Enter), 또는 맨 마지막 코드 블록 끝에서 ↓
+    src.addEventListener('keydown', tabInSource);
+    // 위지윅 코드 블록에서 빠져나오기: ↓ 로 아래 줄로 (맨 마지막 코드 블록이면 끝에서 ↓ 를 누르면 아래에 빈 줄을 만듦)
+    // Enter 는 언제나 코드 안 줄바꿈(빈 줄에서 Enter 두 번으로 빠져나가던 기능은 뺌)
     // ProseMirror 보다 먼저 받으려고 바깥(root)에서 capture 로 듣는다
     root.addEventListener('keydown', codeBlockExit, true);
+    root.addEventListener('keydown', tabInWysiwyg, true);
+    // 위지윅에서 Ctrl+Y = 다시 하기 (Toast 는 Ctrl+Shift+Z 만 받으므로 바꿔서 넘김)
+    root.addEventListener('keydown', e => {
+      if (srcOn || !ed || !ed.isWysiwygMode() || !(e.ctrlKey || e.metaKey) || e.shiftKey || e.altKey || (e.key || '').toLowerCase() !== 'y') return;
+      const v = pmView();
+      if (!v || !v.hasFocus()) return;
+      e.preventDefault(); e.stopPropagation();
+      v.dom.dispatchEvent(new KeyboardEvent('keydown', { key: 'Z', code: 'KeyZ', keyCode: 90, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: true, bubbles: true, cancelable: true }));
+    }, true);
     src.addEventListener('input', () => {
       fit();
       if (opts.onSourceInput) opts.onSourceInput(src.value);
@@ -513,12 +570,33 @@ window.NoteEditor = (() => {
     paint();
   }
 
-  /** $apply: 소스에서 고친 본문을 에디터에 넣는다 */
+  /**
+   * Toast 는 본문의 일부 HTML(<!DOCTYPE …>, <?php … ?> 등)을 위지윅으로 바꾸다 오류를 내고 빈 화면이 된다.
+   * 그 상태에서 고치면 본문이 통째로 날아가므로, 넣다가 오류가 나면 false (에디터는 비워 둠)
+   */
+  function tryLoad(md) {
+    try { keepScroll(() => ed.setMarkdown(md, false)); return true; }
+    catch (err) {
+      console.warn('위지윅으로 열 수 없는 본문', err);
+      try { ed.setMarkdown('', false); } catch { /* 비우기도 안 되면 그대로 */ }
+      if (opts.notify) opts.notify('이 노트에는 위지윅으로 바꿀 수 없는 HTML 이 들어 있어 소스로 보여 줍니다');
+      return false;
+    }
+  }
+
+  /** $apply: 소스에서 고친 본문을 에디터에 넣는다. 에디터에 못 넣으면 소스에 그대로 두고 false */
   function leaveSource(apply) {
-    if (!srcOn) return;
+    if (!srcOn) return true;
     // 소스에서 쓴 그대로 먼저 저장하게 한다(에디터로 넘어가면 모양이 정리되므로)
     if (apply && opts.beforeLeaveSource) opts.beforeLeaveSource();
     const body = src.value;
+    if (apply) {
+      suppress = true;
+      let ok;
+      try { ok = tryLoad(body); if (ok) freshHistory(); } finally { setTimeout(() => { suppress = false; }, 0); }
+      if (!ok) return false;
+      loadedFrom = body; loadedMd = mdOut();
+    }
     srcOn = false;
     root.classList.remove('ne-source-on');
     src.hidden = true; srcWrap.hidden = true;
@@ -526,27 +604,23 @@ window.NoteEditor = (() => {
     if (imgTip) imgTip.hidden = true;
     srcTab.classList.remove('active');
     if (prevTab) prevTab.classList.add('active');
-    if (apply) {
-      // 소스로 연 노트는 에디터에 아직 안 들어가 있으므로 탭을 바꿀 때 넣는다
-      suppress = true;
-      try { keepScroll(() => ed.setMarkdown(body, false)); } finally { setTimeout(() => { suppress = false; }, 0); }
-      loadedFrom = body; loadedMd = mdOut();
-    }
     if (opts.onSourceMode) opts.onSourceMode(false);
+    return true;
   }
 
   function set(md) {
     leaveSource(false);
     suppress = true;
+    let ok;
     try {
-      keepScroll(() => {
-        ed.setMarkdown(md || '', false);
-        if (ed.moveCursorToStart) ed.moveCursorToStart(false);
-      });
+      ok = tryLoad(md || '');
+      if (ok && ed.moveCursorToStart) ed.moveCursorToStart(false);
+      freshHistory();
     } finally {
       // change 이벤트가 바로 다음 틱에 올 수도 있어 한 틱 뒤에 푼다
       setTimeout(() => { suppress = false; }, 0);
     }
+    if (!ok) { enterSource(md || ''); lastMode = 'source'; return md || ''; }   // 위지윅으로 못 여는 본문 → 소스로
     loadedFrom = md || ''; loadedMd = mdOut();
     return loadedMd;
   }
@@ -597,8 +671,9 @@ window.NoteEditor = (() => {
       if (mode === 'source' || mode === 'markdown') { if (!srcOn) enterSource(); }   // 마크다운 탭은 없앰 → 소스로
       else {
         const want = mode === 'markdown' ? 'markdown' : 'wysiwyg';
-        if (srcOn) leaveSource(true);
-        if (ed.isWysiwygMode() !== (want === 'wysiwyg')) keepScroll(() => ed.changeMode(want, true));
+        if (!srcOn || leaveSource(true)) {
+          if (ed.isWysiwygMode() !== (want === 'wysiwyg')) { keepScroll(() => ed.changeMode(want, true)); freshHistory(); }
+        }
       }
       lastMode = curMode();
     } finally {
@@ -859,6 +934,19 @@ window.NoteEditor = (() => {
 
   // ---------- 바꾸기 ----------
   /** 마크다운·위지윅 탭의 ProseMirror 화면 (되돌리기(Ctrl+Z)되게 여기에 바로 고침) */
+  /**
+   * 되돌리기(Ctrl+Z) 기록 비우기. 노트를 에디터에 넣는 것(setMarkdown)·모드 바꾸기도 기록에 남아서
+   * 열자마자 Ctrl+Z 를 누르면 본문이 통째로 사라지거나 앞 노트 내용이 나오던 문제를 막는다.
+   */
+  function freshHistory() {
+    if (!ed) return;
+    const views = new Set([pmView(), ed.wwEditor && ed.wwEditor.view, ed.mdEditor && ed.mdEditor.view].filter(Boolean));
+    views.forEach(v => {
+      const st = v.state;
+      try { v.updateState(st.constructor.create({ schema: st.schema, doc: st.doc, selection: st.selection, plugins: st.plugins })); } catch (e) { console.warn(e); }
+    });
+  }
+
   function pmView() {
     const m = ed && ed.getCurrentModeEditor && ed.getCurrentModeEditor();
     return m && m.view ? m.view : null;
@@ -950,6 +1038,12 @@ window.NoteEditor = (() => {
     set,
     // 소스 탭에서는 쓴 그대로를 돌려준다
     get: () => (srcOn ? src.value : mdOut()),
+    /** 본문이 $md(열었을 때 txt) 그대로인지. 위지윅은 모양만 정리된 경우(열고 아무것도 안 고침)도 같다고 봄 */
+    same: md => {
+      if (srcOn) return src.value === md;
+      const out = mdOut();
+      return out === md || (out === loadedMd && loadedFrom === md);
+    },
     isSource: () => srcOn,
     /** 소스 탭으로 연다. $caret: 커서 위치(0 = 본문 맨 앞) */
     showSource: caret => {
@@ -972,6 +1066,16 @@ window.NoteEditor = (() => {
     },
     /** 한글 등 조합 입력 중인지 (조합 중에는 글을 건드리지 않음) */
     composing: () => composingNow,
+    /** 본문 첫 블록 엿보기: { text, plain(보통 글·제목 줄이면 true — 코드 블록·목록·표 등은 false) } */
+    firstBlock: () => {
+      if (srcOn) {
+        const l = src.value.split('\n')[0];
+        return { text: l, plain: !/^\s*(```|~~~|\|)/.test(l) };
+      }
+      const v = pmView(), f = v && v.state.doc.firstChild;
+      if (!f) return null;
+      return { text: f.textContent, plain: !f.type.spec.code && /^(paragraph|heading)$/.test(f.type.name) && !/^\s*(```|~~~)/.test(f.textContent) };
+    },
     /** 본문 첫 줄을 떼어 내 돌려준다(제목으로 쓰려고). 커서는 그 아래 줄에 그대로 */
     takeFirstLine: () => {
       if (srcOn) {

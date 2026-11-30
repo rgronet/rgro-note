@@ -179,6 +179,13 @@ final class Backup
             self::rmdir($tmp);
             throw new RuntimeException('복원 폴더를 제자리로 옮기지 못했습니다. 지금 데이터는 그대로입니다.');
         }
+        // 백업에 들어가지 않는 이 설치의 설정(백업 설정 · 마지막 백업 시각)은 그대로 이어 씀
+        if ($kept !== '') {
+            foreach (['settings.json', '.lastbackup'] as $f) {
+                $from = $users . '/' . $kept . '/' . $f;
+                if (is_file($from) && !is_file("$cur/$f")) { @copy($from, "$cur/$f"); @touch("$cur/$f", (int)filemtime($from)); }
+            }
+        }
         self::pruneOld($uid);
         return ['notes' => $noteCount, 'files' => $fileCount, 'skipped' => $skipped, 'kept' => $kept];
     }

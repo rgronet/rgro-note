@@ -9,7 +9,7 @@ if (!is_dir(DATA_DIR)) @mkdir(DATA_DIR, 0707, true);
 if (!is_dir(DATA_DIR) || !is_writable(DATA_DIR)) {
     http_response_code(500);
     echo '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-        . '<title>알지로 노트 설치 확인</title><body style="font-family:sans-serif;max-width:560px;margin:40px auto;padding:0 16px;line-height:1.6">'
+        . '<title>알지로노트 설치 확인</title><body style="font-family:sans-serif;max-width:560px;margin:40px auto;padding:0 16px;line-height:1.6">'
         . '<h2>노트 저장 폴더에 쓸 수 없습니다</h2>'
         . '<p>폴더: <code>' . e(DATA_DIR) . '</code></p>'
         . '<p>FTP 프로그램에서 이 폴더(없으면 만들어서)의 권한을 <b>707</b>(또는 웹서버가 쓸 수 있게)로 바꾼 뒤 새로고침하세요.<br>'
@@ -26,10 +26,10 @@ $desktop = ($_COOKIE['note_desktop'] ?? '') === '1';
 $ext = fn(string $url) => $desktop ? 'rgronote:open?url=' . rawurlencode($url) : $url;
 $user = current_user();
 if ($user && !empty($user['must_change'])) redirect('password.php');   // 처음 암호로 들어왔으면 암호부터 바꾸게
-$app = (string)config('app_name', '알지로 노트');
-$v = '113';   // 정적 파일 캐시 갱신용
+$app = (string)config('app_name', '알지로노트');
+$v = '131';   // 정적 파일 캐시 갱신용
 $loginErr = (string)($_SESSION['login_err'] ?? '');
-$loginNote = !$user && !empty($_SESSION['after_login']) ? '다른 PC 의 알지로 노트 연결을 허용하려면 먼저 로그인하세요.' : '';
+$loginNote = !$user && !empty($_SESSION['after_login']) ? '다른 PC 의 알지로노트 연결을 허용하려면 먼저 로그인하세요.' : '';
 $loginId = (string)($_SESSION['login_id'] ?? '');
 unset($_SESSION['login_err'], $_SESSION['login_id']);
 // 만든 곳·만든 사람 (로그인 화면·사이드바 아래·사용자 정보)
@@ -59,6 +59,7 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
 <script src="assets/vendor/toastui/toastui-editor-all.min.js" defer></script>
 <script src="assets/vendor/toastui/ko-kr.min.js" defer></script>
 <script src="assets/editor.js?v=<?= $v ?>" defer></script>
+<script src="assets/devstore.js?v=<?= $v ?>" defer></script>
 <script src="assets/app.js?v=<?= $v ?>" defer></script>
 <?php endif; ?>
 </head>
@@ -132,7 +133,7 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
     </nav>
     <form method="post" action="logout.php" class="side-foot">
       <button type="button" class="who" data-act="user-info" title="사용자 정보 · 사용 용량 (<?= e($user['email'] ?: $user['uid']) ?>)"><?= e($user['name'] ?: ($user['email'] ?: $user['uid'])) ?></button>
-      <button type="button" class="text-btn" data-act="backup-open">백업·복원</button>
+      <button type="button" class="text-btn" data-act="backup-open" title="백업·복원 · 자동 백업 · 알림 · 원격 서버">⚙ 설정</button>
       <input type="hidden" name="csrf" value="<?= e(csrf_token()) ?>">
       <button class="text-btn">로그아웃</button>
       <div class="credit"><?= $credit ?></div>
@@ -148,6 +149,15 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
     <p class="share-note" id="share-note"></p>
     <div class="dlg-foot"><button type="button" class="btn small" data-act="share-close">닫기</button></div>
   </dialog>
+  <dialog id="tagbulk-dlg" aria-labelledby="tagbulk-title">
+    <h3 id="tagbulk-title">🏷 태그 바꾸기</h3>
+    <p class="share-what" id="tagbulk-what"></p>
+    <p class="muted tb-help">체크를 풀면 모두에서 빼고, 체크하면 모두에 붙입니다. 가운데 줄(일부에만 있음)은 그대로 둡니다.</p>
+    <div id="tagbulk-list"></div>
+    <input type="text" id="tagbulk-add" list="tagbulk-dl" placeholder="더 붙일 태그 (여러 개는 쉼표로)" autocomplete="off">
+    <datalist id="tagbulk-dl"></datalist>
+    <div class="dlg-foot"><button type="button" class="btn small" id="tagbulk-cancel">취소</button> <button type="button" class="btn small primary" id="tagbulk-ok">적용</button></div>
+  </dialog>
   <dialog id="macro-dlg" aria-labelledby="macro-title">
     <h3 id="macro-title">빠른 입력 관리</h3>
     <p class="macro-help">누르면 본문 커서 자리(제목 칸에 있으면 제목)에 바로 넣습니다. "막대"를 켠 것(최대 5개)은 편집 화면 위에 버튼으로 나오고 Alt+1~5 로도 넣습니다.<br>
@@ -160,7 +170,7 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
   <dialog id="remote-dlg" aria-labelledby="remote-title">
     <h3 id="remote-title">원격 서버 추가</h3>
     <div id="rm-step1" class="rm-form">
-      <p class="muted small" id="rm-help">다른 곳에 설치한 알지로 노트(웹 서버)를 이 PC 에 붙여, 그 서버의 노트북을 같이 씁니다.<br>중요한 노트는 이 PC 에, 업무 노트는 서버에 둘 수 있습니다.</p>
+      <p class="muted small" id="rm-help">다른 곳에 설치한 알지로노트(웹 서버)를 이 PC 에 붙여, 그 서버의 노트북을 같이 씁니다.<br>중요한 노트는 이 PC 에, 업무 노트는 서버에 둘 수 있습니다.</p>
       <label>서버 주소 <input type="text" id="rm-url" placeholder="note.example.com" autocomplete="url" autocapitalize="off" spellcheck="false"></label>
       <label>이 PC 이름 <small class="muted">(서버의 "연결된 기기" 목록에 보입니다)</small> <input type="text" id="rm-device" maxlength="40"></label>
       <p class="login-err" id="rm-err" hidden></p>
@@ -184,11 +194,6 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
       <p class="muted small" id="dev-note"></p>
       <p id="dev-all" hidden><button type="button" class="btn small danger" data-act="dev-revoke-all">모두 끊기</button></p>
     </section>
-    <section id="rm-box" class="dev-box" hidden>
-      <h4>연결한 원격 서버</h4>
-      <ul class="dev-list" id="rm-list"></ul>
-      <p><button type="button" class="btn small" data-act="rm-add">＋ 원격 추가</button></p>
-    </section>
 <?php if (($user['method'] ?? '') === 'password' || !empty((Auth::accounts()[$user['uid']] ?? [])['login_id']) && Auth::enabled('password')): ?>
     <p class="user-pw"><a class="btn small" href="password.php">🔑 암호 바꾸기</a></p>
 <?php endif; ?>
@@ -199,6 +204,11 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
   <div id="nag" class="nag" role="status" hidden><span id="nag-msg"></span>
     <button type="button" class="btn small primary" data-act="nag-backup">백업하기</button>
     <button type="button" class="btn small" data-act="nag-close">나중에</button></div>
+  <dialog id="unsaved-dlg" aria-labelledby="unsaved-title">
+    <h3 id="unsaved-title">저장하지 않은 내용이 있습니다</h3>
+    <p class="muted small">"<b id="unsaved-name"></b>" 에서 고친 내용을 저장할까요?</p>
+    <div class="dlg-foot"><button type="button" class="btn small" data-unsaved="cancel">취소</button> <button type="button" class="btn small" data-unsaved="discard">저장 안 함</button> <button type="button" class="btn small primary" data-unsaved="save">저장</button></div>
+  </dialog>
   <dialog id="secret-dlg" aria-labelledby="secret-title">
     <h3 id="secret-title"></h3>
     <p class="muted small" id="secret-msg"></p>
@@ -212,7 +222,14 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
     </form>
   </dialog>
   <dialog id="backup-dlg" aria-labelledby="backup-title">
-    <h3 id="backup-title">백업 · 복원</h3>
+    <h3 id="backup-title">⚙ 설정</h3>
+    <nav class="set-tabs" role="tablist">
+      <button type="button" role="tab" data-set-tab="bk" class="on">💾 백업·복원</button>
+      <button type="button" role="tab" data-set-tab="auto">⏱ 자동 백업·알림</button>
+      <button type="button" role="tab" data-set-tab="rm" id="set-tab-rm" hidden>☁ 원격 서버</button>
+      <button type="button" role="tab" data-set-tab="dev" id="set-tab-dev" hidden>📱 이 기기</button>
+    </nav>
+    <div class="set-pane" data-pane="bk">
     <section>
       <h4>백업 받기</h4>
       <p>노트, 첨부, 노트북, 태그, 날짜를 모두 zip 하나로 내려받습니다.</p>
@@ -236,6 +253,7 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
       <summary>zip 으로 복원</summary>
       <p>백업 zip 으로 지금 노트를 <b>통째로 바꿉니다.</b> 지금 데이터는 서버에 자동 보관됩니다(최근 3번).
          PC 의 <code>data/users/u1</code> 폴더를 압축한 zip 도 됩니다.</p>
+      <label class="restore-to" id="restore-to-row" hidden>복원할 곳 <select id="restore-to"></select></label>
       <input type="file" id="restore-file" accept=".zip,application/zip">
       <div class="restore-row">
         <button type="button" class="btn danger" data-act="restore-run" id="restore-run" disabled>복원</button>
@@ -244,6 +262,58 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
       <div id="restore-result" class="enex-result" role="alert" hidden></div>
       <p id="restore-msg" role="status"></p>
     </details>
+    </div>
+    <div class="set-pane" data-pane="auto" hidden>
+      <section>
+        <h4>⏱ 서버 자동 백업</h4>
+        <p class="set-desc">노트를 고치면 백업 zip 을 저절로 만들어 둡니다.<br>실수로 지우거나 망가뜨렸을 때 아래 목록에서 골라 그때로 되돌릴 수 있습니다.</p>
+        <p class="muted small" id="ab-where"></p>
+        <label class="set-row"><input type="checkbox" id="ab-on"> <b>자동 백업 쓰기</b></label>
+        <div class="set-conds">
+          <label>· 마지막 백업 뒤 <input type="number" min="0" max="365" id="ab-days"> 일이 지났을 때</label>
+          <label>· 마지막 백업 뒤 노트를 <input type="number" min="0" max="100000" id="ab-changes"> 개 넘게 고쳤을 때</label>
+          <label>· 노트를 고치고 <input type="number" min="0" max="720" id="ab-idle"> 시간 동안 더 안 고쳤을 때 <span class="muted small">(작업을 마친 것으로 봄)</span></label>
+        </div>
+        <div class="set-conds">
+          <label>· 백업 파일은 최근 <input type="number" min="1" max="100" id="ab-keep"> 개 까지 두고, 더 생기면 가장 오래된 것부터 지웁니다</label>
+          <label id="ab-folder-row" hidden>· 저장 폴더 <input type="text" id="ab-folder" placeholder="비우면 노트 데이터 폴더 안 (예: D:\노트백업)"></label>
+        </div>
+        <p class="muted small set-note">숫자를 0 으로 하면 해당하는 조건은 쓰지 않습니다.<br>알지로노트 화면을 열어 둔 동안 확인합니다(서버가 혼자 돌지는 않음).</p>
+        <p><button type="button" class="btn small" data-act="ab-now">지금 백업</button> <span class="muted small" id="ab-msg" role="status"></span></p>
+        <details class="ab-box" id="ab-box"><summary id="ab-sum">백업 목록</summary>
+          <ul class="dev-list ab-files" id="ab-files"></ul>
+        </details>
+      </section>
+      <section>
+        <h4>🔔 백업 알림</h4>
+        <label class="set-row"><input type="checkbox" id="nag-on"> <b>백업 알림 쓰기</b></label>
+        <div class="set-conds">
+          <label>· 마지막으로 백업을 받은 지 <input type="number" min="0" max="365" id="nag-days"> 일이 지났을 때</label>
+          <label>· 그 뒤 노트를 <input type="number" min="0" max="100000" id="nag-changes"> 개 넘게 고쳤을 때</label>
+          <label>· 노트를 고치고 <input type="number" min="0" max="720" id="nag-idle"> 시간이 지나도 백업을 안 받았을 때</label>
+        </div>
+        <p class="muted small" id="nag-state"></p>
+      </section>
+      <p class="set-save"><button type="button" class="btn small primary" data-act="set-save">설정 저장</button> <span class="muted small" id="set-msg" role="status"></span></p>
+    </div>
+    <div class="set-pane" data-pane="rm" hidden>
+    <section id="rm-box" class="dev-box">
+      <h4>연결한 원격 서버</h4>
+      <ul class="dev-list" id="rm-list"></ul>
+      <p><button type="button" class="btn small" data-act="rm-add">＋ 원격 추가</button></p>
+    </section>
+    </div>
+    <div class="set-pane" data-pane="dev" hidden>
+    <section id="devst-box" class="dev-box">
+      <h4>📱 이 기기에 저장</h4>
+      <p class="devst-msg" id="devst-msg"></p>
+      <p class="devst-btns"><button type="button" class="btn small" data-act="devst-backup" id="devst-bak" hidden>⬇ 백업 받기</button>
+        <button type="button" class="btn small" data-act="devst-restore" id="devst-res" hidden>⬆ 백업에서 복원</button>
+        <button type="button" class="btn small" data-act="devst-toggle" id="devst-btn">켜기</button>
+        <input type="file" id="devst-file" accept=".zip,application/zip" hidden></p>
+      <p class="devst-msg" id="devst-last"></p>
+    </section>
+    </div>
     <div class="dlg-foot"><button type="button" class="btn" data-act="backup-close">닫기</button></div>
   </dialog>
   <div id="side-dim" data-act="close-side"></div>
@@ -306,7 +376,8 @@ $credit = '<a href="' . e($ext('https://rgro.net')) . '"' . ($desktop ? '' : ' t
       <button type="button" class="nb-label" id="ed-nb-label" data-act="ed-more" title="이 노트의 노트북 (눌러서 옮기기)" hidden></button>
       <span class="spacer"></span>
       <span id="save-state"></span>
-      <button class="btn small" data-act="close-win" id="btn-close-win" title="저장하고 창 닫기">닫기</button>
+      <button class="btn small" data-act="save" id="btn-save" title="저장 (Ctrl+S)" disabled hidden>저장</button>
+      <button class="btn small" data-act="close-win" id="btn-close-win" title="창 닫기">닫기</button>
       <span id="macro-bar" class="macro-bar" role="group" aria-label="빠른 입력"></span>
       <span class="more-wrap">
         <button class="icon" data-act="macro-menu" id="btn-macro" title="빠른 입력 (날짜·시간·자주 쓰는 문구)" aria-haspopup="true" aria-expanded="false">⚡</button>

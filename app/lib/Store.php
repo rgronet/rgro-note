@@ -101,7 +101,7 @@ final class Store
             $body = ltrim(implode("\n", $lines), "\n");
             $now = time();
             $id = $this->importInto($idx, [
-                'title' => $title !== '' ? $title : '알지로 노트 사용법',
+                'title' => $title !== '' ? $title : '알지로노트 사용법',
                 'body' => $body, 'notebook' => $idx['notebooks'][0]['id'] ?? 'nb-default', 'tags' => ['안내'],
                 'created' => $now, 'updated' => $now, 'src' => 'welcome:guide',
             ]);
